@@ -110,6 +110,13 @@ func (t *Tool) Declaration() *tool.Declaration {
 	}
 }
 
+// ToolMetadata 标识 transfer_to_agent 属于子智能体委派工具。
+func (t *Tool) ToolMetadata() tool.ToolMetadata {
+	return tool.ToolMetadata{
+		Source: tool.SourceSubAgent,
+	}
+}
+
 // Call implements the tool.CallableTool interface.
 func (t *Tool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	var req Request

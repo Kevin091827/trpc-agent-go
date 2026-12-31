@@ -56,6 +56,10 @@ const (
 	// ToolCallArgsExtensionKey stores tool call arguments keyed by tool call ID
 	// on tool result events.
 	ToolCallArgsExtensionKey = "trpc_agent.tool_call_args"
+
+	// ContextUsageExtensionKey 用于在开启事件输出时，将序列化后的 model.ContextWindowUsage
+	// 快照写入 LLM 响应事件的 Extensions 中。
+	ContextUsageExtensionKey = "trpc_agent.context_usage"
 )
 
 // Event represents an event in conversation between agents and users.

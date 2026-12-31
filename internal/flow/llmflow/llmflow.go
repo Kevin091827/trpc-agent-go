@@ -24,6 +24,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	atrace "trpc.group/trpc-go/trpc-agent-go/agent/trace"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
@@ -87,6 +88,7 @@ type Options struct {
 	SyncSummaryIntraRun             bool
 	EnableContextCompaction         bool
 	ContextCompactionThresholdRatio float64
+	ContextUsage                    agent.ContextUsageConfig
 }
 
 // ModelBaseResolution describes the base model for one LLM call.
@@ -109,6 +111,7 @@ type Flow struct {
 	syncSummaryIntraRun             bool
 	enableContextCompaction         bool
 	contextCompactionThresholdRatio float64
+	contextUsage                    agent.ContextUsageConfig
 }
 
 type contextCompactionTailProcessor interface {
@@ -123,9 +126,10 @@ type contextCompactionTailProcessor interface {
 }
 
 type contextCompactionRebuildPlan struct {
-	beforeContent    *model.Request
-	contentProcessor *processor.ContentRequestProcessor
-	tailProcessors   []contextCompactionTailProcessor
+	beforeContent       *model.Request
+	contentProcessor    *processor.ContentRequestProcessor
+	tailProcessors      []contextCompactionTailProcessor
+	collectorCheckpoint int
 }
 
 type summarySnapshot struct {
@@ -153,6 +157,7 @@ func New(
 		contextCompactionThresholdRatio: normalizeContextCompactionThresholdRatio(
 			opts.ContextCompactionThresholdRatio,
 		),
+		contextUsage: opts.ContextUsage,
 	}
 }
 
@@ -559,6 +564,15 @@ func (f *Flow) runOneStep(
 		defer func() {
 			invocation.Model = originalModel
 		}()
+		effectiveContextUsage := agent.MergeContextUsageConfig(
+			f.contextUsage,
+			invocation.RunOptions.ContextUsage,
+		)
+		if effectiveContextUsage.Enabled {
+			callIndex := len(agent.ContextUsageHistory(invocation)) + 1
+			contextusage.Attach(invocation, effectiveContextUsage, callIndex)
+			defer contextusage.Detach(invocation)
+		}
 	}
 	// 1. Preprocess (prepare request).
 	rebuildPlan := f.preprocess(ctx, invocation, llmRequest, eventChan)
@@ -675,6 +689,22 @@ func (f *Flow) processStreamingResponses(
 		if eventInvocation == nil {
 			eventInvocation = currentInvocation
 		}
+		var finalizedContextUsage *model.ContextWindowUsage
+		if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
+			!collector.IsFinalized() &&
+			response != nil && !response.IsPartial &&
+			(response.Done || (response.Usage != nil && response.Usage.PromptTokens > 0)) {
+			finalizedContextUsage = collector.FinalizeAfterModel(ctx, llmRequest, response)
+			if finalizedContextUsage != nil {
+				agent.RecordContextUsage(eventInvocation, finalizedContextUsage)
+				if currentInvocation != nil && currentInvocation != eventInvocation {
+					agent.RecordContextUsage(currentInvocation, finalizedContextUsage)
+				}
+				if cb := collector.Config().Callback; cb != nil {
+					cb(ctx, finalizedContextUsage.Clone())
+				}
+			}
+		}
 		// Handle after model callbacks.
 		updatedCtx, customResp, cbErr := f.handleAfterModelCallbacks(
 			ctx,
@@ -724,6 +754,22 @@ func (f *Flow) processStreamingResponses(
 			response,
 			llmRequest,
 		)
+		if finalizedContextUsage != nil {
+			if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
+				collector.Config().EmitEvent {
+				if extErr := event.SetExtension(
+					llmResponseEvent,
+					event.ContextUsageExtensionKey,
+					finalizedContextUsage,
+				); extErr != nil {
+					log.WarnfContext(
+						ctx,
+						"Failed to attach context usage extension to event: %v",
+						extErr,
+					)
+				}
+			}
+		}
 		agent.EmitEvent(ctx, eventInvocation, eventChan, llmResponseEvent)
 		lastEvent = llmResponseEvent
 		if tracker != nil {
@@ -1016,8 +1062,9 @@ func (f *Flow) preprocess(
 				contentProcessor.AddSessionSummary &&
 				contentProcessor.TimelineFilterMode == processor.TimelineFilterAll {
 				rebuildPlan = &contextCompactionRebuildPlan{
-					beforeContent:    cloneRequestForContextCompaction(llmRequest),
-					contentProcessor: contentProcessor,
+					beforeContent:       cloneRequestForContextCompaction(llmRequest),
+					contentProcessor:    contentProcessor,
+					collectorCheckpoint: contextusage.FromInvocation(invocation).Checkpoint(),
 				}
 			}
 		} else {
@@ -1141,6 +1188,9 @@ func (f *Flow) rebuildRequestForContextCompaction(
 	}
 	if rebuilt.Tools == nil {
 		rebuilt.Tools = make(map[string]tool.Tool)
+	}
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		collector.Restore(rebuildPlan.collectorCheckpoint)
 	}
 	rebuildPlan.contentProcessor.ProcessRequest(ctx, invocation, rebuilt, nil)
 	for _, tailProcessor := range rebuildPlan.tailProcessors {
@@ -1375,6 +1425,12 @@ func shouldSyncCompactContext(
 	if err != nil {
 		return false
 	}
+	if len(req.Tools) > 0 {
+		toolTokens, err := model.CountToolsTokens(ctx, counter, req.Tools)
+		if err == nil {
+			tokens += toolTokens
+		}
+	}
 
 	threshold := contextCompactionThreshold(inv, ratio)
 	return tokens >= threshold
@@ -1572,6 +1628,9 @@ func appendRunOptionTools(
 			continue
 		}
 		seen[name] = true
+		if meta := tool.MetadataOf(tl); meta.Source == "" {
+			tl = tool.WithMetadata(tl, tool.ToolMetadata{Source: tool.SourceExternal})
+		}
 		allTools = append(allTools, tl)
 		externalNames[name] = true
 		if hasUserToolTracking {
@@ -1707,6 +1766,15 @@ func (f *Flow) callLLM(
 		return ctx, func(yield func(*model.Response) bool) {
 			yield(customResp)
 		}, nil
+	}
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		beforeUsage := collector.FinalizeBeforeModel(ctx, invocation, callModel, llmRequest)
+		if beforeUsage != nil {
+			agent.RecordContextUsage(invocation, beforeUsage)
+			if cfg := collector.Config(); cfg.IncludeBeforeModel && cfg.Callback != nil {
+				cfg.Callback(ctx, beforeUsage.Clone())
+			}
+		}
 	}
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
 	toolworkspaceexec "trpc.group/trpc-go/trpc-agent-go/tool/workspaceexec"
@@ -129,6 +130,7 @@ func (p *WorkspaceExecRequestProcessor) ProcessRequest(
 		return
 	}
 
+	added := false
 	idx := findSystemMessageIndex(req.Messages)
 	if idx >= 0 {
 		sys := &req.Messages[idx]
@@ -138,11 +140,18 @@ func (p *WorkspaceExecRequestProcessor) ProcessRequest(
 			} else {
 				sys.Content = guidance
 			}
+			added = true
 		}
 	} else {
 		req.Messages = append([]model.Message{
 			model.NewSystemMessage(guidance),
 		}, req.Messages...)
+		added = true
+	}
+	if added {
+		if collector := contextusage.FromInvocation(inv); collector != nil {
+			collector.RecordText(model.ContextCategorySystemPrompt, "workspace_exec", "", guidance)
+		}
 	}
 
 	if inv == nil {

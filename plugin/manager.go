@@ -17,6 +17,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
@@ -52,8 +53,10 @@ type EventHook func(
 
 // Registry exposes hook registration points for a single plugin.
 type Registry struct {
-	name string
-	mgr  *Manager
+	name            string
+	mgr             *Manager
+	contextCategory model.ContextCategory
+	contextSource   string
 }
 
 // BeforeAgent registers a before-agent callback.
@@ -97,13 +100,31 @@ func (r *Registry) BeforeModel(cb model.BeforeModelCallbackStructured) {
 	if r == nil || r.mgr == nil || cb == nil {
 		return
 	}
+	pluginName := r.name
+	cat := r.contextCategory
+	src := r.contextSource
 	r.mgr.modelCallbacks.RegisterBeforeModel(
 		func(ctx context.Context, args *model.BeforeModelArgs) (
 			*model.BeforeModelResult, error,
 		) {
+			var (
+				collector *contextusage.Collector
+				before    contextusage.RequestSnapshot
+			)
+			if args != nil && args.Request != nil {
+				if inv, ok := agent.InvocationFromContext(ctx); ok && inv != nil {
+					if c := contextusage.FromInvocation(inv); c != nil {
+						collector = c
+						before = contextusage.SnapshotRequest(args.Request)
+					}
+				}
+			}
 			res, err := cb(ctx, args)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", r.name, err)
+				return nil, fmt.Errorf("%s: %w", pluginName, err)
+			}
+			if collector != nil && args != nil && args.Request != nil {
+				collector.RecordPluginDelta(pluginName, cat, src, before, args.Request)
 			}
 			return res, nil
 		},

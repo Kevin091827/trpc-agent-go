@@ -17,6 +17,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	promptstate "trpc.group/trpc-go/trpc-agent-go/internal/prompt/adapter/state"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -180,16 +181,33 @@ func (p *InstructionRequestProcessor) ProcessRequest(
 	)
 
 	// Process instruction and system prompt with state injection.
-	processedInstruction, processedSystemPrompt := p.processInstructionsWithState(
+	processedInstruction, processedSystemPrompt, outputSchemaInstr := p.processInstructionsWithStateParts(
 		ctx,
 		invocation,
 	)
-	if processedInstruction == "" && processedSystemPrompt == "" {
+	if processedInstruction == "" && processedSystemPrompt == "" && outputSchemaInstr == "" {
 		return
 	}
 
+	combinedInstruction := processedInstruction
+	if outputSchemaInstr != "" {
+		combinedInstruction = p.combineInstructions(combinedInstruction, outputSchemaInstr)
+	}
+
 	// Update the request messages with processed instructions.
-	p.updateRequestMessages(req, processedInstruction, processedSystemPrompt)
+	p.updateRequestMessages(req, combinedInstruction, processedSystemPrompt)
+
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		if processedSystemPrompt != "" {
+			collector.RecordText(model.ContextCategoryRules, "global_instruction", "", processedSystemPrompt)
+		}
+		if processedInstruction != "" {
+			collector.RecordText(model.ContextCategorySystemPrompt, "instruction", "", processedInstruction)
+		}
+		if outputSchemaInstr != "" {
+			collector.RecordText(model.ContextCategorySystemPrompt, "output_schema", "", outputSchemaInstr)
+		}
+	}
 
 	// Send a preprocessing event.
 	p.sendPreprocessingEvent(ctx, invocation, ch)
@@ -201,6 +219,17 @@ func (p *InstructionRequestProcessor) processInstructionsWithState(
 	ctx context.Context,
 	invocation *agent.Invocation,
 ) (string, string) {
+	instr, sysPrompt, outputSchemaInstr := p.processInstructionsWithStateParts(ctx, invocation)
+	if outputSchemaInstr != "" {
+		instr = p.combineInstructions(instr, outputSchemaInstr)
+	}
+	return instr, sysPrompt
+}
+
+func (p *InstructionRequestProcessor) processInstructionsWithStateParts(
+	ctx context.Context,
+	invocation *agent.Invocation,
+) (string, string, string) {
 	// Prefer invocation-based resolvers, then dynamic getters, then static
 	// fields.
 	var processedInstruction string
@@ -252,24 +281,17 @@ func (p *InstructionRequestProcessor) processInstructionsWithState(
 	// Automatically inject JSON output instructions after prompt rendering so
 	// literal schema braces are never interpreted as placeholders.
 	// Precedence: invocation.StructuredOutputSchema > StructuredOutputSchema > OutputSchema.
+	var jsonInstructions string
 	if structuredOutputSchema := p.resolveStructuredOutputSchema(invocation); structuredOutputSchema != nil {
-		jsonInstructions := p.generateStructuredOutputJSONInstructions(
+		jsonInstructions = p.generateStructuredOutputJSONInstructions(
 			invocation,
 			structuredOutputSchema,
 		)
-		processedInstruction = p.combineInstructions(
-			processedInstruction,
-			jsonInstructions,
-		)
 	} else if p.OutputSchema != nil {
-		jsonInstructions := p.generateJSONInstructions(p.OutputSchema)
-		processedInstruction = p.combineInstructions(
-			processedInstruction,
-			jsonInstructions,
-		)
+		jsonInstructions = p.generateJSONInstructions(p.OutputSchema)
 	}
 
-	return processedInstruction, processedSystemPrompt
+	return processedInstruction, processedSystemPrompt, jsonInstructions
 }
 
 func (p *InstructionRequestProcessor) resolveStructuredOutputSchema(invocation *agent.Invocation) map[string]any {

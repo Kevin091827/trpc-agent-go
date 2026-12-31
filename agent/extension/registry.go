@@ -91,7 +91,14 @@ func (r *Registry) Tools(tools ...tool.Tool) {
 		if t == nil {
 			continue
 		}
-		r.tools = append(r.tools, t)
+		meta := tool.MetadataOf(t)
+		if meta.Source == "" {
+			meta.Source = tool.SourcePlugin
+		}
+		if meta.Group == "" {
+			meta.Group = r.name
+		}
+		r.tools = append(r.tools, tool.WithMetadata(t, meta))
 	}
 }
 

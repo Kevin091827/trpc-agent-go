@@ -1054,6 +1054,9 @@ type RunOptions struct {
 	// ExecutionTraceEnabled enables in-process execution trace recording for this run.
 	ExecutionTraceEnabled bool
 
+	// ContextUsage 配置本次 Run 的上下文窗口占用追踪（默认关闭）。
+	ContextUsage ContextUsageConfig
+
 	// RequestID is the request id of the request.
 	RequestID string
 

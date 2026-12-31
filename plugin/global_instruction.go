@@ -59,6 +59,8 @@ func (p *GlobalInstruction) Register(r *Registry) {
 	if p == nil || r == nil {
 		return
 	}
+	r.contextCategory = model.ContextCategoryRules
+	r.contextSource = "plugin_global_instruction"
 	r.BeforeModel(p.beforeModel)
 }
 

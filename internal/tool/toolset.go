@@ -92,6 +92,15 @@ func (t *NamedTool) Original() tool.Tool {
 	return t.original
 }
 
+// ToolMetadata 透传底层工具的来源元数据，并在未设置 Group 时自动补充当前 ToolSet 名称。
+func (t *NamedTool) ToolMetadata() tool.ToolMetadata {
+	meta := tool.MetadataOf(t.original)
+	if meta.Group == "" && t.name != "" {
+		meta.Group = t.name
+	}
+	return meta
+}
+
 // Call delegates to the original tool's Call method.
 func (t *NamedTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if callable, ok := t.original.(tool.CallableTool); ok {

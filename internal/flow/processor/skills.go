@@ -20,6 +20,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/skillprofile"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -346,6 +347,7 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 
 	// 2) Loaded skills full content (merge into existing system message).
 	sort.Strings(loaded) // stable prompt order
+	collector := contextusage.FromInvocation(inv)
 
 	var lb strings.Builder
 	for _, name := range loaded {
@@ -359,29 +361,35 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 			)
 			continue
 		}
+		var sb strings.Builder
 		if sk.Body != "" {
-			lb.WriteString("\n[Loaded] ")
-			lb.WriteString(name)
-			lb.WriteString("\n")
-			p.appendSkillPathHints(&lb, ctx, repo, name)
-			lb.WriteString("\n")
-			lb.WriteString(sk.Body)
-			lb.WriteString("\n")
+			sb.WriteString("\n[Loaded] ")
+			sb.WriteString(name)
+			sb.WriteString("\n")
+			p.appendSkillPathHints(&sb, ctx, repo, name)
+			sb.WriteString("\n")
+			sb.WriteString(sk.Body)
+			sb.WriteString("\n")
 		}
 		// Docs
 		sel := p.getDocsSelection(ctx, inv, name)
 		// Summary line to make selected docs explicit.
-		lb.WriteString("Docs loaded: ")
+		sb.WriteString("Docs loaded: ")
 		if len(sel) == 0 {
-			lb.WriteString("none\n")
+			sb.WriteString("none\n")
 		} else {
-			lb.WriteString(strings.Join(sel, ", "))
-			lb.WriteString("\n")
+			sb.WriteString(strings.Join(sel, ", "))
+			sb.WriteString("\n")
 		}
 		if len(sel) > 0 {
 			if docText := p.buildDocsText(sk, sel); docText != "" {
-				lb.WriteString(docText)
+				sb.WriteString(docText)
 			}
+		}
+		skillBlock := sb.String()
+		lb.WriteString(skillBlock)
+		if collector != nil && skillBlock != "" {
+			collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_loaded", name, skillBlock)
 		}
 	}
 	if s := lb.String(); s != "" {
@@ -788,6 +796,7 @@ func (p *SkillsRequestProcessor) injectOverview(
 	}
 	overview := b.String()
 
+	added := false
 	idx := findSystemMessageIndex(req.Messages)
 	if idx >= 0 {
 		sys := &req.Messages[idx]
@@ -803,12 +812,21 @@ func (p *SkillsRequestProcessor) injectOverview(
 			} else {
 				sys.Content = overview
 			}
+			added = true
+		}
+		if added {
+			if collector := contextusage.FromInvocation(inv); collector != nil {
+				collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_overview", "", overview)
+			}
 		}
 		return
 	}
 	// No system message yet: create one at the front.
 	msg := model.NewSystemMessage(overview)
 	req.Messages = append([]model.Message{msg}, req.Messages...)
+	if collector := contextusage.FromInvocation(inv); collector != nil {
+		collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_overview", "", overview)
+	}
 }
 
 func (p *SkillsRequestProcessor) toolFlagsForInvocation(

@@ -556,6 +556,9 @@ type Options struct {
 	// tools (transfer_to_agent, await_user_reply, ...) continue to
 	// share the same extension tool set.
 	extensionContributedTools []tool.Tool
+
+	// ContextUsage 配置当前 Agent 每次 LLM 调用的上下文窗口占用追踪（默认关闭）。
+	ContextUsage agent.ContextUsageConfig
 }
 
 // SkillToolProfile controls which framework-provided skill tools are enabled.
@@ -1670,6 +1673,14 @@ func WithPostToolPrompt(prompt string) Option {
 func WithEnablePostToolPrompt(enable bool) Option {
 	return func(opts *Options) {
 		opts.postToolPromptEnabled = &enable
+	}
+}
+
+// WithContextUsageTracking 为当前 Agent 开启每次 LLM 调用的上下文窗口占用追踪；
+// 单次调用可通过 agent.WithContextUsageTracking 覆盖该配置。
+func WithContextUsageTracking(opts ...agent.ContextUsageOption) Option {
+	return func(o *Options) {
+		o.ContextUsage = agent.NewContextUsageConfig(opts...)
 	}
 }
 

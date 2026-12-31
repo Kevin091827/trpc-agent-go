@@ -26,6 +26,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/graph"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/fileref"
 	iflow "trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/util/message"
@@ -512,6 +513,14 @@ func (p *ContentRequestProcessor) ProcessRequest(
 		)
 		msg = annotateUserMessageWithAttachedFiles(msg)
 		req.Messages = append(req.Messages, msg)
+		if collector := contextusage.FromInvocation(invocation); collector != nil {
+			collector.RecordMessages(
+				model.ContextCategoryConversation,
+				"current_input",
+				"",
+				[]model.Message{msg},
+			)
+		}
 		log.DebugfContext(
 			ctx,
 			"Content request processor: added invocation message with "+
@@ -543,6 +552,18 @@ func (p *ContentRequestProcessor) injectFewShotMessages(
 		req.Messages,
 		examples,
 	)
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		flat := make([]model.Message, 0, len(examples)*2)
+		for _, ex := range examples {
+			flat = append(flat, ex...)
+		}
+		collector.RecordMessages(
+			model.ContextCategoryConversation,
+			"few_shot",
+			"",
+			flat,
+		)
+	}
 }
 
 func (p *ContentRequestProcessor) runtimeConfigFromInvocation(
@@ -582,11 +603,21 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		summaryText, summaryUpdatedAt = p.getSessionSummaryText(invocation)
 	}
 
+	collector := contextusage.FromInvocation(invocation)
+
 	// Preload memories into system prompt if configured.
 	// PreloadMemory: 0 = disabled, -1 = all, N > 0 = adaptive preload budget.
 	if p.PreloadMemory != 0 && invocation.MemoryService != nil {
 		if memMsg := p.getPreloadMemoryMessage(ctx, invocation); memMsg != nil {
 			p.injectSystemContextMessage(req, *memMsg)
+			if collector != nil {
+				collector.RecordText(
+					model.ContextCategoryConversation,
+					"preload_memory",
+					"",
+					memMsg.Content,
+				)
+			}
 		}
 	}
 	if summaryText != "" {
@@ -597,11 +628,20 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 			// message in history when applicable.
 		} else {
 			// Default system-mode: inject as system context message.
+			formattedSummary := p.formatSummary(summaryText)
 			summaryMsg := model.Message{
 				Role:    model.RoleSystem,
-				Content: p.formatSummary(summaryText),
+				Content: formattedSummary,
 			}
 			p.injectSystemContextMessage(req, summaryMsg)
+			if collector != nil {
+				collector.RecordText(
+					model.ContextCategoryConversation,
+					"session_summary",
+					"system",
+					formattedSummary,
+				)
+			}
 		}
 	}
 	if !skipHistory &&
@@ -609,6 +649,14 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		invocation.SessionService != nil {
 		if recallMsg := p.getPreloadSessionRecallMessage(ctx, invocation); recallMsg != nil {
 			p.injectSystemContextMessage(req, *recallMsg)
+			if collector != nil {
+				collector.RecordText(
+					model.ContextCategoryConversation,
+					"preload_session_recall",
+					"",
+					recallMsg.Content,
+				)
+			}
 		}
 	}
 
@@ -633,11 +681,30 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 	// turn. If no such message exists, fall back to a trailing user message in
 	// req.Messages (for example, injected context) to avoid creating an extra
 	// adjacent user block.
+	rawHistoryMsgs := messages
 	if summaryText != "" && p.SessionSummaryInjectionMode == SessionSummaryInjectionUser {
 		messages = p.prependSummaryUserMessage(summaryText, messages, req.Messages)
+		if collector != nil {
+			if formatted := p.formatSummaryForUser(summaryText); formatted != "" {
+				collector.RecordText(
+					model.ContextCategoryConversation,
+					"session_summary",
+					"user",
+					formatted,
+				)
+			}
+		}
 	}
 
 	req.Messages = append(req.Messages, messages...)
+	if collector != nil && len(rawHistoryMsgs) > 0 {
+		collector.RecordMessages(
+			model.ContextCategoryConversation,
+			"history",
+			"",
+			rawHistoryMsgs,
+		)
+	}
 	return len(messages) == 0
 }
 
@@ -674,6 +741,14 @@ func (p *ContentRequestProcessor) injectInjectedContextMessages(invocation *agen
 		return
 	}
 	req.Messages = append(req.Messages, messages...)
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		collector.RecordMessages(
+			model.ContextCategoryConversation,
+			"injected_context",
+			"",
+			messages,
+		)
+	}
 }
 
 // getSessionSummaryText returns the raw session summary text and its

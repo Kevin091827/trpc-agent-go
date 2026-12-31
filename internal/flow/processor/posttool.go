@@ -14,6 +14,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -101,6 +102,9 @@ func (p *PostToolRequestProcessor) ProcessRequest(
 			[]model.Message{{Role: model.RoleSystem, Content: p.prompt}},
 			req.Messages...,
 		)
+	}
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		collector.RecordText(model.ContextCategorySystemPrompt, "post_tool", "", p.prompt)
 	}
 }
 

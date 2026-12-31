@@ -13,10 +13,12 @@ package tiktoken
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/tiktoken-go/tokenizer"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // Counter implements a tiktoken-based token counter compatible with model.TokenCounter.
@@ -158,4 +160,20 @@ func (c *Counter) CountTokensRange(ctx context.Context, messages []model.Message
 		total += tokens
 	}
 	return total, nil
+}
+
+// CountToolTokens 使用 tiktoken-go 估算单个工具声明的 Token 数。
+func (c *Counter) CountToolTokens(_ context.Context, decl *tool.Declaration) (int, error) {
+	if decl == nil {
+		return 0, nil
+	}
+	raw, err := json.Marshal(decl)
+	if err != nil {
+		return 0, fmt.Errorf("marshal tool declaration %q failed: %w", decl.Name, err)
+	}
+	toks, _, err := c.encoding.Encode(string(raw))
+	if err != nil {
+		return 0, fmt.Errorf("encode tool declaration %q failed: %w", decl.Name, err)
+	}
+	return len(toks), nil
 }

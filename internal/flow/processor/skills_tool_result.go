@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
@@ -216,24 +217,38 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		toolCalls,
 	)
 
+	collector := contextusage.FromInvocation(inv)
 	materialized := make(map[string]struct{}, len(lastToolMsgIdx))
 	for skillName, idx := range lastToolMsgIdx {
 		if idx < 0 || idx >= len(req.Messages) {
 			continue
 		}
 		msg := &req.Messages[idx]
+		origContent := msg.Content
 		out, ok := p.buildToolResultContent(
 			ctx,
 			inv,
 			repo,
 			skillName,
-			msg.Content,
+			origContent,
 		)
 		if !ok {
 			continue
 		}
 		msg.Content = out
 		materialized[skillName] = struct{}{}
+		if collector != nil && len(out) > len(origContent) {
+			added := strings.TrimPrefix(out, origContent)
+			if added == out && len(origContent) < len(out) {
+				added = out[len(origContent):]
+			}
+			collector.RecordToolResultInjection(
+				model.ContextCategorySkillsMCPPlugin,
+				"skills_loaded",
+				skillName,
+				added,
+			)
+		}
 	}
 
 	fallbackContent := p.buildFallbackSystemContent(
@@ -251,6 +266,14 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		p.removeLoadedContextMessage(req)
 	} else {
 		p.upsertLoadedContextMessage(req, fallbackContent)
+		if collector != nil {
+			collector.RecordText(
+				model.ContextCategorySkillsMCPPlugin,
+				"skills_loaded",
+				"",
+				fallbackContent,
+			)
+		}
 	}
 	return loaded
 }

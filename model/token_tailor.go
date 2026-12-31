@@ -11,8 +11,12 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"unicode/utf8"
+
+	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // defaultApproxRunesPerToken is the default approximate runes per token heuristic.
@@ -75,6 +79,67 @@ type TokenCounter interface {
 	// CountTokensRange returns the estimated token count for a range of messages.
 	// This is more efficient than calling CountTokens multiple times.
 	CountTokensRange(ctx context.Context, messages []Message, start, end int) (int, error)
+}
+
+// ToolTokenCounter 是 TokenCounter 的可选扩展接口，用于直接估算工具声明的 Token 数。
+type ToolTokenCounter interface {
+	// CountToolTokens 返回单个工具声明（Declaration）的估算 Token 数。
+	CountToolTokens(ctx context.Context, decl *tool.Declaration) (int, error)
+}
+
+// CountToolTokens 使用 counter 估算单个工具声明的 Token 数。
+// 若 counter 实现了 ToolTokenCounter 则直接调用；否则将 Declaration 序列化为 JSON 后交给 CountTokens 估算。
+func CountToolTokens(ctx context.Context, counter TokenCounter, decl *tool.Declaration) (int, error) {
+	if decl == nil {
+		return 0, nil
+	}
+	if counter == nil {
+		counter = NewSimpleTokenCounter()
+	}
+	if ttc, ok := counter.(ToolTokenCounter); ok {
+		return ttc.CountToolTokens(ctx, decl)
+	}
+	raw, err := json.Marshal(decl)
+	if err != nil {
+		return 0, fmt.Errorf("marshal tool declaration %q failed: %w", decl.Name, err)
+	}
+	return counter.CountTokens(ctx, Message{
+		Role:    RoleSystem,
+		Content: string(raw),
+	})
+}
+
+// CountToolsTokens 按工具名确定性排序后，汇总估算整组工具声明的 Token 总数。
+func CountToolsTokens(ctx context.Context, counter TokenCounter, tools map[string]tool.Tool) (int, error) {
+	if len(tools) == 0 {
+		return 0, nil
+	}
+	if counter == nil {
+		counter = NewSimpleTokenCounter()
+	}
+	names := make([]string, 0, len(tools))
+	for name := range tools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	total := 0
+	for _, name := range names {
+		t := tools[name]
+		if t == nil {
+			continue
+		}
+		decl := t.Declaration()
+		if decl == nil {
+			continue
+		}
+		tokens, err := CountToolTokens(ctx, counter, decl)
+		if err != nil {
+			return 0, err
+		}
+		total += tokens
+	}
+	return total, nil
 }
 
 // TailoringStrategy tailors messages to fit within a token budget.
@@ -215,6 +280,21 @@ func (c *SimpleTokenCounter) CountTokensRange(ctx context.Context, messages []Me
 		total += tokens
 	}
 	return total, nil
+}
+
+// CountToolTokens 使用 SimpleTokenCounter 估算单个工具声明的 Token 数。
+func (c *SimpleTokenCounter) CountToolTokens(ctx context.Context, decl *tool.Declaration) (int, error) {
+	if decl == nil {
+		return 0, nil
+	}
+	raw, err := json.Marshal(decl)
+	if err != nil {
+		return 0, fmt.Errorf("marshal tool declaration %q failed: %w", decl.Name, err)
+	}
+	return c.CountTokens(ctx, Message{
+		Role:    RoleSystem,
+		Content: string(raw),
+	})
 }
 
 // MiddleOutStrategy removes messages from the middle until within token budget.

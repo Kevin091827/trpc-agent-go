@@ -17,6 +17,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -103,7 +104,11 @@ func (p *TimeRequestProcessor) ProcessRequest(
 	timeContent := fmt.Sprintf("The current time is: %s", currentTime)
 
 	// Add time information to the system message.
-	p.addTimeToSystemMessage(req, timeContent)
+	if p.addTimeToSystemMessage(req, timeContent) {
+		if collector := contextusage.FromInvocation(invocation); collector != nil {
+			collector.RecordText(model.ContextCategorySystemPrompt, "time", "", timeContent)
+		}
+	}
 }
 
 // SupportsContextCompactionRebuild reports that time decoration can be safely
@@ -149,7 +154,7 @@ func (p *TimeRequestProcessor) getCurrentTime() string {
 }
 
 // addTimeToSystemMessage adds time information to the system message.
-func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeContent string) {
+func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeContent string) bool {
 	// Find existing system message or create new one.
 	systemMsgIndex := findLastSystemMessageIndex(req.Messages)
 
@@ -163,11 +168,14 @@ func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeCo
 				req.Messages[systemMsgIndex].Content += "\n\n" +
 					timeContent
 			}
+			return true
 		}
+		return false
 	} else {
 		// No existing system message, create new one.
 		timeMsg := model.NewSystemMessage(timeContent)
 		req.Messages = append([]model.Message{timeMsg}, req.Messages...)
+		return true
 	}
 }
 

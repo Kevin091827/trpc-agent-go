@@ -35,6 +35,7 @@ type FunctionTool[I, O any] struct {
 	// skipSummarization indicates whether the outer flow should skip
 	// the post-tool summarization step after this tool returns.
 	skipSummarization bool
+	metadata          tool.ToolMetadata
 }
 
 // Option is a function that configures a FunctionTool.
@@ -49,6 +50,7 @@ type functionToolOptions struct {
 	skipSummarization bool
 	inputSchema       *tool.Schema
 	outputSchema      *tool.Schema
+	metadata          tool.ToolMetadata
 }
 
 // WithName sets the name of the function tool.
@@ -106,6 +108,20 @@ func WithOutputSchema(schema *tool.Schema) Option {
 	}
 }
 
+// WithMetadata 为函数工具附加来源与分组元数据。
+func WithMetadata(meta tool.ToolMetadata) Option {
+	return func(opts *functionToolOptions) {
+		opts.metadata = meta
+	}
+}
+
+// WithSource 设置函数工具的来源分类。
+func WithSource(source tool.Source) Option {
+	return func(opts *functionToolOptions) {
+		opts.metadata.Source = source
+	}
+}
+
 // NewFunctionTool creates and returns a new instance of FunctionTool with the specified
 // function implementation and optional configuration.
 // Parameters:
@@ -159,6 +175,7 @@ func NewFunctionTool[I, O any](fn func(context.Context, I) (O, error), opts ...O
 		inputSchema:       iSchema,
 		outputSchema:      oSchema,
 		skipSummarization: options.skipSummarization,
+		metadata:          options.metadata,
 	}
 }
 
@@ -213,6 +230,15 @@ func (ft *FunctionTool[I, O]) Declaration() *tool.Declaration {
 	}
 }
 
+// ToolMetadata 返回函数工具的来源元数据；未显式配置时默认为 tool.SourceFunction。
+func (ft *FunctionTool[I, O]) ToolMetadata() tool.ToolMetadata {
+	meta := ft.metadata
+	if meta.Source == "" {
+		meta.Source = tool.SourceFunction
+	}
+	return meta
+}
+
 // StreamableFunctionTool implements the CallableTool interface for executing functions
 // that return streaming results. It extends the basic FunctionTool to support
 // streaming output through StreamReader.
@@ -226,6 +252,7 @@ type StreamableFunctionTool[I, O any] struct {
 	unmarshaler  unmarshaler
 	// skipSummarization has the same meaning as in FunctionTool.
 	skipSummarization bool
+	metadata          tool.ToolMetadata
 }
 
 // NewStreamableFunctionTool creates a new StreamableFunctionTool instance.
@@ -276,6 +303,7 @@ func NewStreamableFunctionTool[I, O any](fn func(context.Context, I) (*tool.Stre
 		inputSchema:       iSchema,
 		outputSchema:      oSchema,
 		skipSummarization: options.skipSummarization,
+		metadata:          options.metadata,
 	}
 }
 
@@ -332,6 +360,15 @@ func (t *StreamableFunctionTool[I, O]) LongRunning() bool {
 // outer-agent summarization after tool.response.
 func (t *StreamableFunctionTool[I, O]) SkipSummarization() bool {
 	return t.skipSummarization
+}
+
+// ToolMetadata 返回流式函数工具的来源元数据；未显式配置时默认为 tool.SourceFunction。
+func (t *StreamableFunctionTool[I, O]) ToolMetadata() tool.ToolMetadata {
+	meta := t.metadata
+	if meta.Source == "" {
+		meta.Source = tool.SourceFunction
+	}
+	return meta
 }
 
 type unmarshaler interface {

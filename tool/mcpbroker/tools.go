@@ -86,6 +86,10 @@ type callToolOutput struct {
 }
 
 func newBrokerTools(b *Broker) []tool.Tool {
+	metaOpt := function.WithMetadata(tool.ToolMetadata{
+		Source: tool.SourceMCP,
+		Group:  "mcpbroker",
+	})
 	return []tool.Tool{
 		function.NewFunctionTool(
 			b.listServers,
@@ -93,6 +97,7 @@ func newBrokerTools(b *Broker) []tool.Tool {
 			function.WithDescription("List named MCP servers already configured for this broker. Use this first when you expect the platform to have preconfigured MCP connections. When configured, server descriptions help choose which server to inspect next. This tool only returns named broker servers; it does not inspect arbitrary URLs."),
 			function.WithInputSchema(emptyObjectSchema()),
 			function.WithOutputSchema(listServersOutputSchema()),
+			metaOpt,
 		),
 		function.NewFunctionTool(
 			b.listTools,
@@ -100,6 +105,7 @@ func newBrokerTools(b *Broker) []tool.Tool {
 			function.WithDescription("List lightweight MCP tool summaries for a selector. Use a named server selector like local_stdio_code, or an ad-hoc HTTP MCP endpoint like https://example.com/mcp. This tool is for discovery only: it returns names, descriptions, signatures, selectors, and output-schema availability, but not raw JSON schema. Use mcp_inspect_tools on the specific tools you plan to call."),
 			function.WithInputSchema(listToolsInputSchema()),
 			function.WithOutputSchema(listToolsOutputSchema()),
+			metaOpt,
 		),
 		function.NewFunctionTool(
 			b.inspectTools,
@@ -107,6 +113,7 @@ func newBrokerTools(b *Broker) []tool.Tool {
 			function.WithDescription("Inspect specific MCP tools and return their input schema. Use this after mcp_list_tools when you need exact parameter structure for selected tools. Pass tool names exactly as returned by mcp_list_tools. By default this tool only returns input schema; set include_output_schema=true only when output schema is also needed."),
 			function.WithInputSchema(inspectToolsInputSchema()),
 			function.WithOutputSchema(inspectToolsOutputSchema()),
+			metaOpt,
 		),
 		function.NewFunctionTool(
 			b.callTool,
@@ -114,6 +121,7 @@ func newBrokerTools(b *Broker) []tool.Tool {
 			function.WithDescription("Call exactly one MCP tool by selector. Use a tool selector like local_stdio_code.add or https://example.com/mcp.add. Prefer selectors returned by mcp_list_tools or mcp_inspect_tools. If an ad-hoc HTTP endpoint would make dot-based parsing ambiguous, you may also use https://example.com/mcp#tool=add. Always pass the remote MCP tool parameters inside the arguments object, never as top-level wrapper fields. Example: mcp_call(selector=\"local_stdio_code.add\", arguments={\"a\": 12, \"b\": 30}). If you need exact parameter structure first, call mcp_inspect_tools before mcp_call. When the selected MCP tool takes no parameters, pass arguments={} explicitly."),
 			function.WithInputSchema(callToolInputSchema()),
 			function.WithOutputSchema(callToolOutputSchema()),
+			metaOpt,
 		),
 	}
 }

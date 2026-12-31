@@ -15,6 +15,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	sessionrecall "trpc.group/trpc-go/trpc-agent-go/internal/session/tool/recall"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
@@ -59,6 +60,9 @@ func (p *OnDemandSessionRequestProcessor) ProcessRequest(
 			[]model.Message{model.NewSystemMessage(onDemandSessionOverview)},
 			req.Messages...,
 		)
+	}
+	if collector := contextusage.FromInvocation(inv); collector != nil {
+		collector.RecordText(model.ContextCategorySystemPrompt, "ondemand_session", "", onDemandSessionOverview)
 	}
 
 	agent.EmitEvent(ctx, inv, ch, event.New(

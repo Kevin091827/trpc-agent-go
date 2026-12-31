@@ -123,3 +123,10 @@ func (t *mcpTool) Declaration() *tool.Declaration {
 		OutputSchema: t.outputSchema,
 	}
 }
+
+// ToolMetadata 标识该工具来源于 MCP Server。
+func (t *mcpTool) ToolMetadata() tool.ToolMetadata {
+	return tool.ToolMetadata{
+		Source: tool.SourceMCP,
+	}
+}

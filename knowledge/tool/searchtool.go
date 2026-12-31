@@ -277,6 +277,7 @@ func NewKnowledgeSearchTool(kb knowledge.Knowledge, opts ...Option) tool.Tool {
 		searchFunc,
 		function.WithName(toolName),
 		function.WithDescription(description),
+		function.WithMetadata(tool.ToolMetadata{Source: tool.SourceKnowledge}),
 	)
 }
 
@@ -362,6 +363,7 @@ func NewAgenticFilterSearchTool(
 		searchFunc,
 		function.WithName(toolName),
 		function.WithDescription(description),
+		function.WithMetadata(tool.ToolMetadata{Source: tool.SourceKnowledge}),
 	)
 }
 

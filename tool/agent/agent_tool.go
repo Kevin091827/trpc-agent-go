@@ -47,6 +47,18 @@ type Tool struct {
 	outputSchema           *tool.Schema
 }
 
+// ToolMetadata 标识 AgentTool 属于子智能体调用工具。
+func (t *Tool) ToolMetadata() tool.ToolMetadata {
+	group := t.name
+	if group == "" && t.agent != nil {
+		group = t.agent.Info().Name
+	}
+	return tool.ToolMetadata{
+		Source: tool.SourceSubAgent,
+		Group:  group,
+	}
+}
+
 // Option is a function that configures an AgentTool.
 type Option func(*agentToolOptions)
 

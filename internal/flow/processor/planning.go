@@ -15,6 +15,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/planner"
@@ -84,6 +85,9 @@ func (p *PlanningRequestProcessor) ProcessRequest(
 		if !hasSystemMessage(req.Messages, planningInstruction) {
 			instructionMsg := model.NewSystemMessage(planningInstruction)
 			req.Messages = append([]model.Message{instructionMsg}, req.Messages...)
+			if collector := contextusage.FromInvocation(invocation); collector != nil {
+				collector.RecordText(model.ContextCategorySystemPrompt, "planning", "", planningInstruction)
+			}
 			log.DebugContext(
 				ctx,
 				"Planning request processor: added planning instruction",
