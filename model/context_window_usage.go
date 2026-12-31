@@ -9,6 +9,8 @@
 
 package model
 
+import "trpc.group/trpc-go/trpc-agent-go/tool"
+
 // ContextUsageSource identifies the source of [ContextWindowUsage.UsedTokens].
 type ContextUsageSource string
 
@@ -53,10 +55,14 @@ type ContextWindowUsage struct {
 // UsageRatio returns UsedTokens divided by ContextWindow, or zero for an
 // unknown window. Ratios above one are preserved for oversized requests.
 func (u ContextWindowUsage) UsageRatio() float64 {
+	return u.windowRatio(u.UsedTokens)
+}
+
+func (u ContextWindowUsage) windowRatio(tokens int) float64 {
 	if u.ContextWindow <= 0 {
 		return 0
 	}
-	return float64(u.UsedTokens) / float64(u.ContextWindow)
+	return float64(tokens) / float64(u.ContextWindow)
 }
 
 // EstimationDelta returns reported input tokens minus the local estimate.
@@ -67,4 +73,52 @@ func (u ContextWindowUsage) EstimationDelta() (int, bool) {
 		return 0, false
 	}
 	return u.UsedTokens - u.Estimate.TotalTokens(), true
+}
+
+// ToolDeclarationUsage describes one category of tool declarations.
+// Tool calls and results in message history are excluded.
+type ToolDeclarationUsage struct {
+	// Kind identifies the category of the declared tools.
+	Kind tool.Kind
+	// Tokens is the local estimate, even when the model reports input usage.
+	Tokens int
+	// WindowRatio is Tokens divided by the full context window, or zero
+	// when the window is unknown.
+	WindowRatio float64
+}
+
+// ToolDeclarationBreakdown returns a fresh slice of nonzero estimates in
+// function, MCP, skill, subagent, knowledge and other order. The rows sum
+// to Estimate.ToolDeclarationTokens. It returns nil for a missing estimate
+// or no tool tokens. Unknown kinds and totals without matching kind data
+// appear under [tool.KindOther].
+//
+// To send the breakdown to a client, serialize the returned rows alongside
+// the snapshot. Decoding the snapshot alone into a new value restores only
+// the aggregate counts.
+func (u ContextWindowUsage) ToolDeclarationBreakdown() []ToolDeclarationUsage {
+	e := u.Estimate
+	if e == nil || e.ToolDeclarationTokens == 0 {
+		return nil
+	}
+	// A manually supplied or replaced aggregate may have no matching
+	// breakdown. Never infer individual categories from the total.
+	var total, size int
+	for _, tokens := range e.toolTokens {
+		if tokens != 0 {
+			total += tokens
+			size++
+		}
+	}
+	if total != e.ToolDeclarationTokens {
+		tokens := e.ToolDeclarationTokens
+		return []ToolDeclarationUsage{{tool.KindOther, tokens, u.windowRatio(tokens)}}
+	}
+	rows := make([]ToolDeclarationUsage, 0, size)
+	for i, tokens := range e.toolTokens {
+		if tokens != 0 {
+			rows = append(rows, ToolDeclarationUsage{declarationKinds[i], tokens, u.windowRatio(tokens)})
+		}
+	}
+	return rows
 }

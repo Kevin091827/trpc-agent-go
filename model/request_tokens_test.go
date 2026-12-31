@@ -135,3 +135,72 @@ func TestEstimateRequestTokensErrors(t *testing.T) {
 	_, err = EstimateRequestTokens(canceled, nil, req)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+type kindEstimateTool struct {
+	*estimateTool
+	kind tool.Kind
+}
+
+func (t kindEstimateTool) ToolKind() tool.Kind { return t.kind }
+
+func TestToolDeclarationBreakdown(t *testing.T) {
+	req := &Request{Tools: make(map[string]tool.Tool)}
+	// Reverse the display order and mix unclassified and custom kinds.
+	for i, kind := range []tool.Kind{
+		"private", tool.KindKnowledge, tool.KindSubAgent, tool.KindSkill,
+		tool.KindMCP, tool.KindMCP, tool.KindFunction,
+	} {
+		name := fmt.Sprintf("tool_%d", i)
+		req.Tools[name] = kindEstimateTool{&estimateTool{decl: &tool.Declaration{Name: name}}, kind}
+	}
+	req.Tools["plain"] = &estimateTool{decl: &tool.Declaration{Name: "plain"}}
+	req.Tools["skipped"] = &estimateTool{}
+	estimate, err := EstimateRequestTokens(context.Background(), rangeLenTokenCounter{}, req)
+	require.NoError(t, err)
+	require.Equal(t, 8, estimate.ToolDeclarationTokens)
+
+	u := ContextWindowUsage{Estimate: &estimate, ContextWindow: 4, UsedTokens: 42, Source: ContextUsageSourceReported}
+	got := u.ToolDeclarationBreakdown()
+	require.Equal(t, []ToolDeclarationUsage{
+		{Kind: tool.KindFunction, Tokens: 1, WindowRatio: 0.25},
+		{Kind: tool.KindMCP, Tokens: 2, WindowRatio: 0.50},
+		{Kind: tool.KindSkill, Tokens: 1, WindowRatio: 0.25},
+		{Kind: tool.KindSubAgent, Tokens: 1, WindowRatio: 0.25},
+		{Kind: tool.KindKnowledge, Tokens: 1, WindowRatio: 0.25},
+		{Kind: tool.KindOther, Tokens: 2, WindowRatio: 0.50},
+	}, got)
+
+	got[0].Tokens = 99
+	u.ContextWindow = 0
+	sum := 0
+	for _, row := range u.ToolDeclarationBreakdown() {
+		require.Zero(t, row.WindowRatio)
+		sum += row.Tokens
+	}
+	require.Equal(t, estimate.ToolDeclarationTokens, sum)
+	require.Equal(t, 1, req.Tools["tool_0"].(kindEstimateTool).calls)
+	require.Empty(t, (ContextWindowUsage{}).ToolDeclarationBreakdown())
+	require.Empty(t, (ContextWindowUsage{Estimate: &RequestTokenEstimate{}}).ToolDeclarationBreakdown())
+}
+
+func TestToolDeclarationBreakdownTotalsOnly(t *testing.T) {
+	req := &Request{Tools: map[string]tool.Tool{
+		"mcp": kindEstimateTool{&estimateTool{decl: &tool.Declaration{Name: "mcp"}}, tool.KindMCP},
+	}}
+	estimate, err := EstimateRequestTokens(context.Background(), nil, req)
+	require.NoError(t, err)
+	raw, err := json.Marshal(estimate)
+	require.NoError(t, err)
+	var decoded RequestTokenEstimate
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	total := estimate.ToolDeclarationTokens
+	u := ContextWindowUsage{Estimate: &decoded, ContextWindow: 1}
+	require.Equal(t, []ToolDeclarationUsage{{Kind: tool.KindOther, Tokens: total, WindowRatio: float64(total)}},
+		u.ToolDeclarationBreakdown())
+
+	// A new total must not be combined with stale per-kind counts.
+	estimate.ToolDeclarationTokens = 1
+	u.Estimate = &estimate
+	require.Equal(t, []ToolDeclarationUsage{{Kind: tool.KindOther, Tokens: 1, WindowRatio: 1}},
+		u.ToolDeclarationBreakdown())
+}

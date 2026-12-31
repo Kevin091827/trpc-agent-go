@@ -55,8 +55,11 @@ func TestTransferTool_Declaration(t *testing.T) {
 		{Name: "calculator", Description: "A calculator agent"},
 	}
 
-	tool := New(agentInfos)
-	declaration := tool.Declaration()
+	handoff := New(agentInfos)
+	if got := tool.KindOf(handoff); got != tool.KindSubAgent {
+		t.Errorf("KindOf() = %q, want %q", got, tool.KindSubAgent)
+	}
+	declaration := handoff.Declaration()
 
 	if declaration.Name != "transfer_to_agent" {
 		t.Errorf("Expected name 'transfer_to_agent', got '%s'", declaration.Name)

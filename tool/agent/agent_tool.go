@@ -1857,6 +1857,9 @@ func (at *Tool) InnerTextMode() InnerTextMode {
 	return tool.NormalizeInnerTextMode(at.innerTextMode)
 }
 
+// ToolKind identifies both static and dynamic agents as sub-agent tools.
+func (*Tool) ToolKind() tool.Kind { return tool.KindSubAgent }
+
 // Declaration returns the tool's declaration information.
 //
 // Note: The tool name must comply with LLM API requirements.

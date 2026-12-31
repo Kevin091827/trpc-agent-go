@@ -92,3 +92,21 @@ func TestSchemaPatternJSON(t *testing.T) {
 		t.Fatalf("pattern = %q, want %q", roundTrip.Pattern, schema.Pattern)
 	}
 }
+
+type classifiedTool struct {
+	Tool
+	kind Kind
+}
+
+func (t *classifiedTool) ToolKind() Kind { return t.kind }
+
+func TestKindOf(t *testing.T) {
+	for _, candidate := range []Tool{nil, (*classifiedTool)(nil), &classifiedTool{}, newMockTool("skill_load")} {
+		if got := KindOf(candidate); got != KindOther {
+			t.Errorf("KindOf(%T) = %q, want %q", candidate, got, KindOther)
+		}
+	}
+	if got := KindOf(&classifiedTool{kind: KindMCP}); got != KindMCP {
+		t.Errorf("KindOf returned %q, want %q", got, KindMCP)
+	}
+}

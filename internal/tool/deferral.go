@@ -97,6 +97,9 @@ func (t *deferralTool) Declaration() *tool.Declaration {
 	return t.base.Declaration()
 }
 
+// ToolKind preserves the wrapped tool's kind regardless of its loading policy.
+func (t *deferralTool) ToolKind() tool.Kind { return tool.KindOf(t.base) }
+
 func (t *deferralTool) ToolMetadata() tool.ToolMetadata {
 	return tool.MetadataOf(t.base)
 }

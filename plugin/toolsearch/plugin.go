@@ -739,6 +739,9 @@ func (t *searchToolWithDynamicDesc) Declaration() *tool.Declaration {
 	return &decl
 }
 
+// ToolKind preserves the search tool's kind when adding the catalog.
+func (t *searchToolWithDynamicDesc) ToolKind() tool.Kind { return tool.KindOf(t.base) }
+
 // Call forwards the invocation to the underlying tool_search implementation.
 func (t *searchToolWithDynamicDesc) Call(ctx context.Context, jsonArgs []byte) (any, error) {
 	if callable, ok := t.base.(tool.CallableTool); ok {

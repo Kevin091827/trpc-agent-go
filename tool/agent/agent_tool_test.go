@@ -904,6 +904,8 @@ func TestTool_Declaration(t *testing.T) {
 	}
 
 	agentTool := NewTool(mockAgent)
+	require.Equal(t, tool.KindSubAgent, tool.KindOf(agentTool))
+	require.Equal(t, tool.KindSubAgent, tool.KindOf(NewDynamicTool()))
 	declaration := agentTool.Declaration()
 
 	if declaration.Name != "test-agent" {

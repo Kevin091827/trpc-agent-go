@@ -326,6 +326,9 @@ func TestFunctionTool_Declaration(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fTool := function.NewFunctionTool(fn, tc.opts...)
+			if got := tool.KindOf(fTool); got != tool.KindFunction {
+				t.Errorf("KindOf() = %q, want %q", got, tool.KindFunction)
+			}
 			decl := fTool.Declaration()
 
 			if decl == nil {
@@ -521,6 +524,9 @@ func TestStreamableFunctionTool_Declaration(t *testing.T) {
 				streamableFunc,
 				tc.opts...,
 			)
+			if got := tool.KindOf(st); got != tool.KindFunction {
+				t.Errorf("KindOf() = %q, want %q", got, tool.KindFunction)
+			}
 			decl := st.Declaration()
 
 			if decl == nil {

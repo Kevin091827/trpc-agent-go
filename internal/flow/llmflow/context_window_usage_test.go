@@ -21,6 +21,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/processor"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
@@ -73,10 +74,73 @@ func TestContextWindowUsagePerModelCall(t *testing.T) {
 		require.NotNil(t, u.Estimate)
 		require.Equal(t, []int{4, 9}[i], u.Estimate.MessageTokens)
 		require.Positive(t, u.Estimate.ToolDeclarationTokens)
+		parts := u.ToolDeclarationBreakdown()
+		require.Len(t, parts, 1)
+		require.Equal(t, tool.KindFunction, parts[0].Kind)
+		require.Equal(t, u.Estimate.ToolDeclarationTokens, parts[0].Tokens)
 		require.Equal(t, u.Estimate.TotalTokens(), u.UsedTokens)
 		_, ok := u.EstimationDelta()
 		require.False(t, ok)
 	}
+}
+
+type usageTool struct {
+	name string
+	kind tool.Kind
+}
+
+func (t usageTool) Declaration() *tool.Declaration { return &tool.Declaration{Name: t.name} }
+func (t usageTool) ToolKind() tool.Kind            { return t.kind }
+
+func TestContextWindowUsageFinalToolDeclarations(t *testing.T) {
+	ctx := context.Background()
+	kept := usageTool{"keep", tool.KindKnowledge}
+	added := usageTool{"plugin_tool", tool.KindSkill}
+	replaced := usageTool{"lookup", tool.KindMCP}
+	tools := []tool.Tool{
+		kept, usageTool{"lookup", tool.KindFunction},
+		usageTool{"filtered", tool.KindSubAgent}, usageTool{"removed", tool.KindOther},
+	}
+	mgr := plugin.MustNewManager(&hookPlugin{name: "inject", reg: func(r *plugin.Registry) {
+		r.BeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			args.Request.Tools[added.name] = added
+			return nil, nil
+		})
+	}})
+	callbacks := model.NewCallbacks().RegisterBeforeModel(
+		func(_ context.Context, req *model.Request) (*model.Response, error) {
+			delete(req.Tools, "removed")
+			req.Tools[replaced.name] = replaced
+			return nil, nil
+		})
+	var got model.ContextWindowUsage
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+	opts := agent.NewRunOptions(
+		agent.WithToolFilter(tool.NewExcludeToolNamesFilter("filtered")),
+		agent.WithModelContextWindow(4096),
+		agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) {
+			got = u
+		}, agent.WithContextUsageTokenCounter(counter)),
+	)
+	inv := runInvocationWithUserMessage(&namedFlowModel{name: "test"},
+		agent.WithInvocationAgent(&minimalAgent{tools: tools}),
+		agent.WithInvocationPlugins(mgr), agent.WithInvocationRunOptions(opts))
+	f := newRunFlow(nil, Options{ModelCallbacks: callbacks})
+	_, err := f.runOneStep(ctx, inv, make(chan *event.Event, 8))
+	require.NoError(t, err)
+	require.NotNil(t, got.Estimate)
+	var want []model.ToolDeclarationUsage
+	total := 0
+	for _, item := range []usageTool{kept, added, replaced} {
+		req := &model.Request{Tools: map[string]tool.Tool{item.name: item}}
+		estimate, err := model.EstimateRequestTokens(ctx, counter, req)
+		require.NoError(t, err)
+		n := estimate.ToolDeclarationTokens
+		total += n
+		want = append(want, model.ToolDeclarationUsage{Kind: item.kind, Tokens: n, WindowRatio: float64(n) / 4096})
+	}
+	require.ElementsMatch(t, want, got.ToolDeclarationBreakdown())
+	require.Equal(t, total, got.Estimate.ToolDeclarationTokens)
 }
 
 func TestContextWindowUsageStream(t *testing.T) {
