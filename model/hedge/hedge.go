@@ -437,7 +437,12 @@ func (r *hedgeRun) launchAttempt(index int) {
 		r.tracker.captures[index] = capture
 	}
 	r.activeCount++
-	go runAttempt(attemptCtx, activeAttempt, capture, seq, r.eventChan)
+	if capture == nil {
+		// 关闭态保持与 main 完全一致的四参数协程启动帧，避免额外 16B 闭包分配。
+		go runAttempt(attemptCtx, activeAttempt, seq, r.eventChan)
+	} else {
+		go runAttemptTracked(attemptCtx, activeAttempt, capture, seq, r.eventChan)
+	}
 }
 
 func (r *hedgeRun) updateLaunchTimer(now time.Time) {
@@ -479,6 +484,41 @@ func (r *hedgeRun) cancelLosers(winner int) {
 func runAttempt(
 	ctx context.Context,
 	activeAttempt *attempt,
+	seq model.Seq[*model.Response],
+	eventChan chan<- attemptEvent,
+) {
+	sawMeaningful := false
+	var terminalFailure *failureRecord
+	seq(func(resp *model.Response) bool {
+		if resp == nil {
+			return true
+		}
+		cloned := resp.Clone()
+		if isWinningResponse(cloned) {
+			sawMeaningful = true
+		}
+		if !sendAttemptEvent(ctx, eventChan, attemptEvent{
+			index:    activeAttempt.index,
+			response: cloned,
+		}) {
+			return false
+		}
+		if !hasHedgeResponseError(cloned) {
+			return true
+		}
+		terminalFailure = &failureRecord{
+			candidate: activeAttempt.candidate.Info().Name,
+			message:   responseErrorMessage(cloned.Error),
+			errType:   cloned.Error.Type,
+		}
+		return false
+	})
+	finishAttempt(ctx, activeAttempt, sawMeaningful, terminalFailure, eventChan)
+}
+
+func runAttemptTracked(
+	ctx context.Context,
+	activeAttempt *attempt,
 	capture *actualCallCapture,
 	seq model.Seq[*model.Response],
 	eventChan chan<- attemptEvent,
@@ -513,6 +553,16 @@ func runAttempt(
 		}
 		return false
 	})
+	finishAttempt(ctx, activeAttempt, sawMeaningful, terminalFailure, eventChan)
+}
+
+func finishAttempt(
+	ctx context.Context,
+	activeAttempt *attempt,
+	sawMeaningful bool,
+	terminalFailure *failureRecord,
+	eventChan chan<- attemptEvent,
+) {
 	if ctx.Err() != nil {
 		return
 	}

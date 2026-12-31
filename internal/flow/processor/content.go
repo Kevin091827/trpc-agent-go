@@ -514,11 +514,11 @@ func (p *ContentRequestProcessor) ProcessRequest(
 		msg = annotateUserMessageWithAttachedFiles(msg)
 		req.Messages = append(req.Messages, msg)
 		if collector := contextusage.FromInvocation(invocation); collector != nil {
-			collector.RecordMessages(
+			collector.RecordAppendMessages(
+				[]model.Message{msg},
 				model.ContextCategoryConversation,
 				"current_input",
 				"",
-				[]model.Message{msg},
 			)
 		}
 		log.DebugfContext(
@@ -548,6 +548,10 @@ func (p *ContentRequestProcessor) injectFewShotMessages(
 	if len(examples) == 0 {
 		return
 	}
+	insertAt := 0
+	for insertAt < len(req.Messages) && req.Messages[insertAt].Role == model.RoleSystem {
+		insertAt++
+	}
 	req.Messages = iflow.InsertFewShotMessages(
 		req.Messages,
 		examples,
@@ -557,11 +561,12 @@ func (p *ContentRequestProcessor) injectFewShotMessages(
 		for _, ex := range examples {
 			flat = append(flat, ex...)
 		}
-		collector.RecordMessages(
+		collector.RecordInsertMessagesAt(
+			insertAt,
+			flat,
 			model.ContextCategoryConversation,
 			"few_shot",
 			"",
-			flat,
 		)
 	}
 }
@@ -609,15 +614,14 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 	// PreloadMemory: 0 = disabled, -1 = all, N > 0 = adaptive preload budget.
 	if p.PreloadMemory != 0 && invocation.MemoryService != nil {
 		if memMsg := p.getPreloadMemoryMessage(ctx, invocation); memMsg != nil {
-			p.injectSystemContextMessage(req, *memMsg)
-			if collector != nil {
-				collector.RecordText(
-					model.ContextCategoryConversation,
-					"preload_memory",
-					"",
-					memMsg.Content,
-				)
-			}
+			p.injectSystemContextMessageWithCollector(
+				req,
+				*memMsg,
+				collector,
+				model.ContextCategoryConversation,
+				"preload_memory",
+				"",
+			)
 		}
 	}
 	if summaryText != "" {
@@ -633,30 +637,28 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 				Role:    model.RoleSystem,
 				Content: formattedSummary,
 			}
-			p.injectSystemContextMessage(req, summaryMsg)
-			if collector != nil {
-				collector.RecordText(
-					model.ContextCategoryConversation,
-					"session_summary",
-					"system",
-					formattedSummary,
-				)
-			}
+			p.injectSystemContextMessageWithCollector(
+				req,
+				summaryMsg,
+				collector,
+				model.ContextCategoryConversation,
+				"session_summary",
+				"system",
+			)
 		}
 	}
 	if !skipHistory &&
 		p.PreloadSessionRecall > 0 &&
 		invocation.SessionService != nil {
 		if recallMsg := p.getPreloadSessionRecallMessage(ctx, invocation); recallMsg != nil {
-			p.injectSystemContextMessage(req, *recallMsg)
-			if collector != nil {
-				collector.RecordText(
-					model.ContextCategoryConversation,
-					"preload_session_recall",
-					"",
-					recallMsg.Content,
-				)
-			}
+			p.injectSystemContextMessageWithCollector(
+				req,
+				*recallMsg,
+				collector,
+				model.ContextCategoryConversation,
+				"preload_session_recall",
+				"",
+			)
 		}
 	}
 
@@ -682,28 +684,65 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 	// req.Messages (for example, injected context) to avoid creating an extra
 	// adjacent user block.
 	rawHistoryMsgs := messages
+	prefixLenBefore := len(req.Messages)
+	var summaryPlacement userSummaryPlacement
 	if summaryText != "" && p.SessionSummaryInjectionMode == SessionSummaryInjectionUser {
-		messages = p.prependSummaryUserMessage(summaryText, messages, req.Messages)
-		if collector != nil {
-			if formatted := p.formatSummaryForUser(summaryText); formatted != "" {
-				collector.RecordText(
-					model.ContextCategoryConversation,
-					"session_summary",
-					"user",
-					formatted,
-				)
-			}
-		}
+		// 仅调用一次 formatSummaryForUser，消息注入与来源统计共用同一份格式化结果。
+		messages, summaryPlacement = p.prependSummaryUserMessageWithPlacement(summaryText, messages, req.Messages)
 	}
 
 	req.Messages = append(req.Messages, messages...)
-	if collector != nil && len(rawHistoryMsgs) > 0 {
-		collector.RecordMessages(
-			model.ContextCategoryConversation,
-			"history",
-			"",
-			rawHistoryMsgs,
-		)
+	if collector != nil {
+		switch summaryPlacement.kind {
+		case userSummaryMergedInHistory:
+			collector.RecordAppendMessages(rawHistoryMsgs, model.ContextCategoryConversation, "history", "")
+			targetSlotIdx := prefixLenBefore + summaryPlacement.targetIdx
+			if summaryPlacement.prevContentLen == 0 {
+				collector.RecordReplaceMessageContentAt(
+					targetSlotIdx,
+					req.Messages[targetSlotIdx],
+					model.ContextCategoryConversation,
+					"session_summary",
+					"user",
+				)
+			} else {
+				addedBytes := len(req.Messages[targetSlotIdx].Content) - summaryPlacement.prevContentLen
+				collector.RecordPrependMessageContentAt(
+					targetSlotIdx,
+					req.Messages[targetSlotIdx],
+					addedBytes,
+					model.ContextCategoryConversation,
+					"session_summary",
+					"user",
+				)
+			}
+		case userSummaryMergedInPrefix:
+			targetSlotIdx := prefixLenBefore - 1
+			if summaryPlacement.prevContentLen == 0 {
+				collector.RecordReplaceMessageContentAt(
+					targetSlotIdx,
+					req.Messages[targetSlotIdx],
+					model.ContextCategoryConversation,
+					"session_summary",
+					"user",
+				)
+			} else {
+				collector.RecordAppendMessageContentAt(
+					targetSlotIdx,
+					req.Messages[targetSlotIdx],
+					summaryPlacement.prevContentLen,
+					model.ContextCategoryConversation,
+					"session_summary",
+					"user",
+				)
+			}
+			collector.RecordAppendMessages(rawHistoryMsgs, model.ContextCategoryConversation, "history", "")
+		case userSummaryPrependedStandalone:
+			collector.RecordAppendMessages(messages[:1], model.ContextCategoryConversation, "session_summary", "user")
+			collector.RecordAppendMessages(rawHistoryMsgs, model.ContextCategoryConversation, "history", "")
+		default:
+			collector.RecordAppendMessages(rawHistoryMsgs, model.ContextCategoryConversation, "history", "")
+		}
 	}
 	return len(messages) == 0
 }
@@ -715,19 +754,44 @@ func (p *ContentRequestProcessor) injectSystemContextMessage(
 	req *model.Request,
 	msg model.Message,
 ) {
+	p.injectSystemContextMessageWithCollector(req, msg, nil, "", "", "")
+}
+
+func (p *ContentRequestProcessor) injectSystemContextMessageWithCollector(
+	req *model.Request,
+	msg model.Message,
+	collector *contextusage.Collector,
+	cat model.ContextCategory,
+	source string,
+	detail string,
+) {
 	if msg.Role != model.RoleSystem {
 		return
 	}
 	systemMsgIndex := findSystemMessageIndex(req.Messages)
 	if systemMsgIndex >= 0 {
+		prevLen := len(req.Messages[systemMsgIndex].Content)
 		if req.Messages[systemMsgIndex].Content == "" {
 			req.Messages[systemMsgIndex].Content = msg.Content
-			return
+		} else {
+			req.Messages[systemMsgIndex].Content += "\n\n" + msg.Content
 		}
-		req.Messages[systemMsgIndex].Content += "\n\n" + msg.Content
+		if collector != nil {
+			collector.RecordAppendMessageContentAt(
+				systemMsgIndex,
+				req.Messages[systemMsgIndex],
+				prevLen,
+				cat,
+				source,
+				detail,
+			)
+		}
 		return
 	}
 	req.Messages = append([]model.Message{msg}, req.Messages...)
+	if collector != nil {
+		collector.RecordInsertMessagesAt(0, []model.Message{msg}, cat, source, detail)
+	}
 }
 
 // injectInjectedContextMessages inserts per-run context messages into the request
@@ -742,11 +806,11 @@ func (p *ContentRequestProcessor) injectInjectedContextMessages(invocation *agen
 	}
 	req.Messages = append(req.Messages, messages...)
 	if collector := contextusage.FromInvocation(invocation); collector != nil {
-		collector.RecordMessages(
+		collector.RecordAppendMessages(
+			messages,
 			model.ContextCategoryConversation,
 			"injected_context",
 			"",
-			messages,
 		)
 	}
 }
@@ -796,6 +860,21 @@ func (p *ContentRequestProcessor) getSessionSummaryMessage(inv *agent.Invocation
 	return &model.Message{Role: model.RoleSystem, Content: content}, updatedAt
 }
 
+type userSummaryMergeKind int
+
+const (
+	userSummaryNone userSummaryMergeKind = iota
+	userSummaryMergedInHistory
+	userSummaryMergedInPrefix
+	userSummaryPrependedStandalone
+)
+
+type userSummaryPlacement struct {
+	kind           userSummaryMergeKind
+	targetIdx      int
+	prevContentLen int
+}
+
 // prependSummaryUserMessage prepends the session summary as a user message
 // before history messages. It checks three merge opportunities in order:
 //  1. If history/current contains a user message, merge the summary into the
@@ -814,12 +893,21 @@ func (p *ContentRequestProcessor) prependSummaryUserMessage(
 	messages []model.Message,
 	reqPrefix []model.Message,
 ) []model.Message {
+	out, _ := p.prependSummaryUserMessageWithPlacement(summaryText, messages, reqPrefix)
+	return out
+}
+
+func (p *ContentRequestProcessor) prependSummaryUserMessageWithPlacement(
+	summaryText string,
+	messages []model.Message,
+	reqPrefix []model.Message,
+) ([]model.Message, userSummaryPlacement) {
 	if summaryText == "" {
-		return messages
+		return messages, userSummaryPlacement{}
 	}
 	formatted := p.formatSummaryForUser(summaryText)
 	if formatted == "" {
-		return messages
+		return messages, userSummaryPlacement{}
 	}
 
 	// Case 1: merge into the first available user history/current message.
@@ -829,12 +917,17 @@ func (p *ContentRequestProcessor) prependSummaryUserMessage(
 		}
 		merged := make([]model.Message, len(messages))
 		copy(merged, messages)
+		prevLen := len(merged[i].Content)
 		if merged[i].Content == "" {
 			merged[i].Content = formatted
 		} else {
 			merged[i].Content = formatted + mergedUserSeparator + merged[i].Content
 		}
-		return merged
+		return merged, userSummaryPlacement{
+			kind:           userSummaryMergedInHistory,
+			targetIdx:      i,
+			prevContentLen: prevLen,
+		}
 	}
 
 	// Case 2: reqPrefix (existing req.Messages) ends with a user message.
@@ -842,12 +935,16 @@ func (p *ContentRequestProcessor) prependSummaryUserMessage(
 	// user history/current message to attach the summary to.
 	if len(reqPrefix) > 0 && reqPrefix[len(reqPrefix)-1].Role == model.RoleUser {
 		last := &reqPrefix[len(reqPrefix)-1]
+		prevLen := len(last.Content)
 		if last.Content == "" {
 			last.Content = formatted
 		} else {
 			last.Content = last.Content + mergedUserSeparator + formatted
 		}
-		return messages
+		return messages, userSummaryPlacement{
+			kind:           userSummaryMergedInPrefix,
+			prevContentLen: prevLen,
+		}
 	}
 
 	// Case 3: prepend as independent user message.
@@ -857,7 +954,9 @@ func (p *ContentRequestProcessor) prependSummaryUserMessage(
 		Content: formatted,
 	})
 	out = append(out, messages...)
-	return out
+	return out, userSummaryPlacement{
+		kind: userSummaryPrependedStandalone,
+	}
 }
 
 // formatSummaryForUser returns a user-role-friendly summary text.

@@ -195,19 +195,14 @@ func (p *InstructionRequestProcessor) ProcessRequest(
 	}
 
 	// Update the request messages with processed instructions.
-	p.updateRequestMessages(req, combinedInstruction, processedSystemPrompt)
-
-	if collector := contextusage.FromInvocation(invocation); collector != nil {
-		if processedSystemPrompt != "" {
-			collector.RecordText(model.ContextCategoryRules, "global_instruction", "", processedSystemPrompt)
-		}
-		if processedInstruction != "" {
-			collector.RecordText(model.ContextCategorySystemPrompt, "instruction", "", processedInstruction)
-		}
-		if outputSchemaInstr != "" {
-			collector.RecordText(model.ContextCategorySystemPrompt, "output_schema", "", outputSchemaInstr)
-		}
-	}
+	p.updateRequestMessagesWithCollector(
+		req,
+		combinedInstruction,
+		processedInstruction,
+		outputSchemaInstr,
+		processedSystemPrompt,
+		contextusage.FromInvocation(invocation),
+	)
 
 	// Send a preprocessing event.
 	p.sendPreprocessingEvent(ctx, invocation, ch)
@@ -340,12 +335,38 @@ func (p *InstructionRequestProcessor) injectStateIntoContent(
 
 // updateRequestMessages updates the request messages with processed instructions.
 func (p *InstructionRequestProcessor) updateRequestMessages(req *model.Request, processedInstruction, processedSystemPrompt string) {
+	p.updateRequestMessagesWithCollector(req, processedInstruction, processedInstruction, "", processedSystemPrompt, nil)
+}
+
+func (p *InstructionRequestProcessor) updateRequestMessagesWithCollector(
+	req *model.Request,
+	combinedInstruction string,
+	processedInstruction string,
+	outputSchemaInstr string,
+	processedSystemPrompt string,
+	collector *contextusage.Collector,
+) {
 	systemMsgIndex := findSystemMessageIndex(req.Messages)
 
 	if systemMsgIndex >= 0 {
-		p.updateExistingSystemMessage(req, systemMsgIndex, processedInstruction, processedSystemPrompt)
+		p.updateExistingSystemMessageWithCollector(
+			req,
+			systemMsgIndex,
+			combinedInstruction,
+			processedInstruction,
+			outputSchemaInstr,
+			processedSystemPrompt,
+			collector,
+		)
 	} else {
-		p.createNewSystemMessage(req, processedInstruction, processedSystemPrompt)
+		p.createNewSystemMessageWithCollector(
+			req,
+			combinedInstruction,
+			processedInstruction,
+			outputSchemaInstr,
+			processedSystemPrompt,
+			collector,
+		)
 	}
 }
 
@@ -353,10 +374,46 @@ func (p *InstructionRequestProcessor) updateRequestMessages(req *model.Request, 
 func (p *InstructionRequestProcessor) updateExistingSystemMessage(
 	req *model.Request, systemMsgIndex int, processedInstruction, processedSystemPrompt string,
 ) {
+	p.updateExistingSystemMessageWithCollector(req, systemMsgIndex, processedInstruction, processedInstruction, "", processedSystemPrompt, nil)
+}
+
+func (p *InstructionRequestProcessor) updateExistingSystemMessageWithCollector(
+	req *model.Request,
+	systemMsgIndex int,
+	combinedInstruction string,
+	processedInstruction string,
+	outputSchemaInstr string,
+	processedSystemPrompt string,
+	collector *contextusage.Collector,
+) {
 	systemMsg := &req.Messages[systemMsgIndex]
 
-	if processedInstruction != "" && !containsInstruction(systemMsg.Content, processedInstruction) {
-		systemMsg.Content += "\n\n" + processedInstruction
+	if combinedInstruction != "" && !containsInstruction(systemMsg.Content, combinedInstruction) {
+		prevLen := len(systemMsg.Content)
+		systemMsg.Content += "\n\n" + combinedInstruction
+		if collector != nil {
+			if processedInstruction != "" && outputSchemaInstr != "" {
+				midEnd := prevLen + 2 + len(processedInstruction)
+				collector.RecordAppendMessageSegmentsAt(systemMsgIndex, *systemMsg, prevLen, []contextusage.ContentSegmentSpan{
+					{
+						Category: model.ContextCategorySystemPrompt,
+						Source:   "instruction",
+						Start:    prevLen,
+						End:      midEnd,
+					},
+					{
+						Category: model.ContextCategorySystemPrompt,
+						Source:   "output_schema",
+						Start:    midEnd,
+						End:      len(systemMsg.Content),
+					},
+				})
+			} else if processedInstruction != "" {
+				collector.RecordAppendMessageContentAt(systemMsgIndex, *systemMsg, prevLen, model.ContextCategorySystemPrompt, "instruction", "")
+			} else {
+				collector.RecordAppendMessageContentAt(systemMsgIndex, *systemMsg, prevLen, model.ContextCategorySystemPrompt, "output_schema", "")
+			}
+		}
 		log.Debugf(
 			"Instruction request processor: appended instruction to " +
 				"existing system message",
@@ -365,6 +422,16 @@ func (p *InstructionRequestProcessor) updateExistingSystemMessage(
 
 	if processedSystemPrompt != "" && !containsInstruction(systemMsg.Content, processedSystemPrompt) {
 		systemMsg.Content = processedSystemPrompt + "\n\n" + systemMsg.Content
+		if collector != nil {
+			collector.RecordPrependMessageContentAt(
+				systemMsgIndex,
+				*systemMsg,
+				len(processedSystemPrompt)+2,
+				model.ContextCategoryRules,
+				"global_instruction",
+				"",
+			)
+		}
 		log.Debugf(
 			"Instruction request processor: prepended system prompt to " +
 				"existing system message",
@@ -376,11 +443,58 @@ func (p *InstructionRequestProcessor) updateExistingSystemMessage(
 func (p *InstructionRequestProcessor) createNewSystemMessage(
 	req *model.Request, processedInstruction, processedSystemPrompt string,
 ) {
-	systemContent := p.buildSystemContent(processedInstruction, processedSystemPrompt)
+	p.createNewSystemMessageWithCollector(req, processedInstruction, processedInstruction, "", processedSystemPrompt, nil)
+}
+
+func (p *InstructionRequestProcessor) createNewSystemMessageWithCollector(
+	req *model.Request,
+	combinedInstruction string,
+	processedInstruction string,
+	outputSchemaInstr string,
+	processedSystemPrompt string,
+	collector *contextusage.Collector,
+) {
+	systemContent := p.buildSystemContent(combinedInstruction, processedSystemPrompt)
 
 	if systemContent != "" {
 		systemMsg := model.NewSystemMessage(systemContent)
 		req.Messages = append([]model.Message{systemMsg}, req.Messages...)
+		if collector != nil {
+			var segs []contextusage.ContentSegmentSpan
+			pos := 0
+			if processedSystemPrompt != "" {
+				end := len(processedSystemPrompt)
+				segs = append(segs, contextusage.ContentSegmentSpan{
+					Category: model.ContextCategoryRules,
+					Source:   "global_instruction",
+					Start:    0,
+					End:      end,
+				})
+				pos = end
+			}
+			if processedInstruction != "" {
+				end := pos + len(processedInstruction)
+				if pos > 0 {
+					end += 2
+				}
+				segs = append(segs, contextusage.ContentSegmentSpan{
+					Category: model.ContextCategorySystemPrompt,
+					Source:   "instruction",
+					Start:    pos,
+					End:      end,
+				})
+				pos = end
+			}
+			if outputSchemaInstr != "" && pos < len(systemContent) {
+				segs = append(segs, contextusage.ContentSegmentSpan{
+					Category: model.ContextCategorySystemPrompt,
+					Source:   "output_schema",
+					Start:    pos,
+					End:      len(systemContent),
+				})
+			}
+			collector.RecordInsertMessageSegmentsAt(0, systemMsg, segs)
+		}
 		log.Debugf(
 			"Instruction request processor: added combined system message",
 		)

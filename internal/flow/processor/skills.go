@@ -349,6 +349,12 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 	sort.Strings(loaded) // stable prompt order
 	collector := contextusage.FromInvocation(inv)
 
+	type loadedSkillChunk struct {
+		name  string
+		start int
+		end   int
+	}
+	var chunks []loadedSkillChunk
 	var lb strings.Builder
 	for _, name := range loaded {
 		sk, err := skill.GetForContext(ctx, repo, name)
@@ -387,11 +393,55 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 			}
 		}
 		if collector != nil && lb.Len() > startLen {
-			collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_loaded", name, lb.String()[startLen:])
+			chunks = append(chunks, loadedSkillChunk{
+				name:  name,
+				start: startLen,
+				end:   lb.Len(),
+			})
 		}
 	}
 	if s := lb.String(); s != "" {
+		sysIdx := findSystemMessageIndex(req.Messages)
+		prevLen := 0
+		if sysIdx >= 0 {
+			prevLen = len(req.Messages[sysIdx].Content)
+		}
 		p.mergeIntoSystem(req, s)
+		if collector != nil && len(chunks) > 0 {
+			if sysIdx >= 0 {
+				sep := 0
+				if prevLen > 0 {
+					sep = 2
+				}
+				segs := make([]contextusage.ContentSegmentSpan, len(chunks))
+				for i, ch := range chunks {
+					start := prevLen + sep + ch.start
+					if i == 0 {
+						start = prevLen
+					}
+					segs[i] = contextusage.ContentSegmentSpan{
+						Category: model.ContextCategorySkillsMCPPlugin,
+						Source:   "skills_loaded",
+						Detail:   ch.name,
+						Start:    start,
+						End:      prevLen + sep + ch.end,
+					}
+				}
+				collector.RecordAppendMessageSegmentsAt(sysIdx, req.Messages[sysIdx], prevLen, segs)
+			} else {
+				segs := make([]contextusage.ContentSegmentSpan, len(chunks))
+				for i, ch := range chunks {
+					segs[i] = contextusage.ContentSegmentSpan{
+						Category: model.ContextCategorySkillsMCPPlugin,
+						Source:   "skills_loaded",
+						Detail:   ch.name,
+						Start:    ch.start,
+						End:      ch.end,
+					}
+				}
+				collector.RecordInsertMessageSegmentsAt(0, req.Messages[0], segs)
+			}
+		}
 	}
 
 	p.maybeOffloadLoadedSkills(ctx, inv, loaded, ch)
@@ -794,14 +844,16 @@ func (p *SkillsRequestProcessor) injectOverview(
 	}
 	overview := b.String()
 
-	added := false
 	idx := findSystemMessageIndex(req.Messages)
 	if idx >= 0 {
 		sys := &req.Messages[idx]
 		if !strings.Contains(sys.Content, skillsOverviewHeader) {
+			prevLen := len(sys.Content)
+			prepended := false
 			if p.protocolGuidanceText(flags) != "" {
 				if sys.Content != "" {
 					sys.Content = overview + "\n\n" + sys.Content
+					prepended = true
 				} else {
 					sys.Content = overview
 				}
@@ -810,11 +862,26 @@ func (p *SkillsRequestProcessor) injectOverview(
 			} else {
 				sys.Content = overview
 			}
-			added = true
-		}
-		if added {
 			if collector := contextusage.FromInvocation(inv); collector != nil {
-				collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_overview", "", overview)
+				if prepended {
+					collector.RecordPrependMessageContentAt(
+						idx,
+						*sys,
+						len(overview)+2,
+						model.ContextCategorySkillsMCPPlugin,
+						"skills_overview",
+						"",
+					)
+				} else {
+					collector.RecordAppendMessageContentAt(
+						idx,
+						*sys,
+						prevLen,
+						model.ContextCategorySkillsMCPPlugin,
+						"skills_overview",
+						"",
+					)
+				}
 			}
 		}
 		return
@@ -823,7 +890,7 @@ func (p *SkillsRequestProcessor) injectOverview(
 	msg := model.NewSystemMessage(overview)
 	req.Messages = append([]model.Message{msg}, req.Messages...)
 	if collector := contextusage.FromInvocation(inv); collector != nil {
-		collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_overview", "", overview)
+		collector.RecordInsertMessagesAt(0, []model.Message{msg}, model.ContextCategorySkillsMCPPlugin, "skills_overview", "")
 	}
 }
 

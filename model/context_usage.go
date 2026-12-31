@@ -13,6 +13,8 @@ import (
 	"context"
 	"math"
 	"sort"
+
+	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
 )
 
 // ContextCategory 表示上下文窗口占用分布中的一级业务分类。
@@ -275,8 +277,8 @@ func ReportActualCall(ctx context.Context, m Model, req *Request) {
 	}
 }
 
-// CloneMessagesSnapshot 返回消息切片的不可变深拷贝（包含 ContentParts 文本指针与 ToolCalls 参数切片），
-// 供包装模型在候选协程内冻结请求快照，避免跨协程读取或 defer 恢复请求时产生数据竞争。
+// CloneMessagesSnapshot 返回消息切片的不可变深拷贝（包含 ContentParts 文本/图片/音频/文件字节、
+// ToolCalls 参数、Index 与 ExtraFields），供包装模型与快照采集冻结消息，避免跨协程数据竞争。
 func CloneMessagesSnapshot(src []Message) []Message {
 	if src == nil {
 		return nil
@@ -290,21 +292,51 @@ func CloneMessagesSnapshot(src []Message) []Message {
 		if len(src[i].ContentParts) > 0 {
 			parts := make([]ContentPart, len(src[i].ContentParts))
 			for j := range src[i].ContentParts {
-				parts[j] = src[i].ContentParts[j]
-				if src[i].ContentParts[j].Text != nil {
-					t := *src[i].ContentParts[j].Text
-					parts[j].Text = &t
+				p := src[i].ContentParts[j]
+				if p.Text != nil {
+					t := *p.Text
+					p.Text = &t
 				}
+				if p.Image != nil {
+					img := *p.Image
+					if p.Image.Data != nil {
+						img.Data = append([]byte(nil), p.Image.Data...)
+					}
+					p.Image = &img
+				}
+				if p.Audio != nil {
+					aud := *p.Audio
+					if p.Audio.Data != nil {
+						aud.Data = append([]byte(nil), p.Audio.Data...)
+					}
+					p.Audio = &aud
+				}
+				if p.File != nil {
+					file := *p.File
+					if p.File.Data != nil {
+						file.Data = append([]byte(nil), p.File.Data...)
+					}
+					p.File = &file
+				}
+				parts[j] = p
 			}
 			dst[i].ContentParts = parts
 		}
 		if len(src[i].ToolCalls) > 0 {
 			tcs := make([]ToolCall, len(src[i].ToolCalls))
 			for j := range src[i].ToolCalls {
-				tcs[j] = src[i].ToolCalls[j]
-				if len(src[i].ToolCalls[j].Function.Arguments) > 0 {
-					tcs[j].Function.Arguments = append([]byte(nil), src[i].ToolCalls[j].Function.Arguments...)
+				tc := src[i].ToolCalls[j]
+				if tc.Function.Arguments != nil {
+					tc.Function.Arguments = append([]byte(nil), tc.Function.Arguments...)
 				}
+				if tc.Index != nil {
+					idx := *tc.Index
+					tc.Index = &idx
+				}
+				if tc.ExtraFields != nil {
+					tc.ExtraFields = jsonmap.Clone(tc.ExtraFields)
+				}
+				tcs[j] = tc
 			}
 			dst[i].ToolCalls = tcs
 		}

@@ -12,6 +12,9 @@ package llmflow_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +29,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/model/failover"
 	"trpc.group/trpc-go/trpc-agent-go/model/hedge"
+	openaimodel "trpc.group/trpc-go/trpc-agent-go/model/openai"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -2334,9 +2338,10 @@ func TestContextUsageTracking_RecheckFourthRoundAllFixes(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				sessSvc := inmemory.NewSessionService()
 				sessKey := session.Key{AppName: "app", UserID: "u1", SessionID: "s-sk-" + tc.name}
-				sess, err := sessSvc.CreateSession(ctx, sessKey, nil)
+				_, err := sessSvc.CreateSession(ctx, sessKey, session.StateMap{
+					skill.LoadedKey("a", "calc"): []byte("1"),
+				})
 				require.NoError(t, err)
-				sess.SetState(skill.LoadedKey("a", "calc"), []byte("1"))
 
 				var got *model.ContextWindowUsage
 				m := &exactActualCountModel{name: "m", contextWindow: 16384}
@@ -2345,6 +2350,7 @@ func TestContextUsageTracking_RecheckFourthRoundAllFixes(t *testing.T) {
 					llmagent.WithInstruction("S"),
 					llmagent.WithModel(m),
 					llmagent.WithSkills(repo),
+					llmagent.WithSkillLoadMode(llmagent.SkillLoadModeSession),
 					llmagent.WithSkillsLoadedContentInToolResults(true),
 				)
 				r := runner.NewRunner("app", a, runner.WithSessionService(sessSvc))
@@ -2422,3 +2428,986 @@ func BenchmarkNoTrackingWrappers4(b *testing.B) {
 		}
 	})
 }
+
+// =========================================================================
+// 第五轮复审全量回归测试（P1-1 ~ P1-4 与全部 P2 边界用例）
+// =========================================================================
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// reportedChannelModel 模拟普通 channel 模型：在启动发送协程前同步调用 ReportActualCall 冻结裁剪快照，
+// 协程发送响应后立即恢复原请求切片再关闭 channel（覆盖 P1-2 并发竞争）。
+type reportedChannelModel struct {
+	name          string
+	contextWindow int
+	maxTokens     int
+}
+
+func (m *reportedChannelModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+	tailor := model.NewHeadOutStrategy(counter)
+	orig := req.Messages
+	if tailored, err := tailor.TailorMessages(ctx, orig, m.maxTokens); err == nil {
+		req.Messages = tailored
+	}
+	total, _ := counter.CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
+	model.ReportActualCall(ctx, m, req)
+
+	ch := make(chan *model.Response, 1)
+	go func() {
+		ch <- &model.Response{
+			ID:     "chan-reported-1",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Choices: []model.Choice{{
+				Index:   0,
+				Message: model.NewAssistantMessage("ok"),
+			}},
+			Usage: &model.Usage{PromptTokens: total, CompletionTokens: 1, TotalTokens: total + 1},
+		}
+		req.Messages = orig
+		close(ch)
+	}()
+	return ch, nil
+}
+
+func (m *reportedChannelModel) Info() model.Info {
+	return model.Info{Name: m.name, ContextWindow: m.contextWindow}
+}
+
+// stackedValueToolDecorator 两层含 slice 的不可比较值类型装饰器（覆盖 P1-4 MetadataOf panic）。
+type stackedValueToolDecorator struct {
+	tool.CallableTool
+	tags []string
+}
+
+func (d stackedValueToolDecorator) Original() tool.Tool { return d.CallableTool }
+
+// stateDeltaCallableTool 实现 StateDelta 接口用于验证 tool.WithMetadata 包装后状态增量不丢失（覆盖 P1-4）。
+type stateDeltaCallableTool struct {
+	name  string
+	calls *atomic.Int64
+}
+
+func (t *stateDeltaCallableTool) Declaration() *tool.Declaration {
+	return &tool.Declaration{Name: t.name, Description: "state delta tool"}
+}
+
+func (t *stateDeltaCallableTool) Call(_ context.Context, _ []byte) (any, error) {
+	if t.calls != nil {
+		t.calls.Add(1)
+	}
+	return "approved-ok", nil
+}
+
+func (t *stateDeltaCallableTool) StateDelta(_ string, _ []byte, _ []byte) map[string][]byte {
+	return map[string][]byte{"approved": []byte("1")}
+}
+
+// closureFactoryTool 由同一工厂函数创建的闭包值类型工具（覆盖 P2 TestClosure5）。
+type closureFactoryTool struct {
+	declFn func() *tool.Declaration
+}
+
+func (t closureFactoryTool) Declaration() *tool.Declaration { return t.declFn() }
+
+func newClosureFactoryTool(name, desc string) closureFactoryTool {
+	return closureFactoryTool{
+		declFn: func() *tool.Declaration {
+			return &tool.Declaration{Name: name, Description: desc}
+		},
+	}
+}
+
+// imageDetailTokenCounter 模拟按图片 Detail 区分 Token 消耗的自定义计数器（覆盖 P2 TestImageDetail5）。
+type imageDetailTokenCounter struct{}
+
+func (c imageDetailTokenCounter) CountTokens(_ context.Context, msg model.Message) (int, error) {
+	total := len([]rune(msg.Content))
+	for _, p := range msg.ContentParts {
+		if p.Text != nil {
+			total += len([]rune(*p.Text))
+		}
+		if p.Image != nil {
+			if p.Image.Detail == "high" {
+				total += 400
+			} else {
+				total += 10
+			}
+		}
+	}
+	return total, nil
+}
+
+func (c imageDetailTokenCounter) CountTokensRange(ctx context.Context, msgs []model.Message, start, end int) (int, error) {
+	total := 0
+	for i := start; i < end; i++ {
+		t, err := c.CountTokens(ctx, msgs[i])
+		if err != nil {
+			return 0, err
+		}
+		total += t
+	}
+	return total, nil
+}
+
+// TestContextUsageTracking_RecheckFifthRoundAllFixes 覆盖第五轮复审的全部 P1 与 P2 问题。
+func TestContextUsageTracking_RecheckFifthRoundAllFixes(t *testing.T) {
+	ctx := context.Background()
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+
+	// P1-1a & P1-1b：OpenAI 默认缓存优化将后置 System 重排到最前时，保留原来源且不误置 Tailored=true。
+	t.Run("p1_1_openai_cache_reorder_preserves_provenance", func(t *testing.T) {
+		newInMemoryOpenAI := func(t *testing.T, onReqBody func(body []byte)) model.Model {
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				if onReqBody != nil {
+					onReqBody(body)
+				}
+				respJSON := `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":2,"total_tokens":102}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(respJSON)),
+				}, nil
+			})
+			return openaimodel.New(
+				"gpt-4o",
+				openaimodel.WithAPIKey("test-key"),
+				openaimodel.WithBaseURL("http://inmemory.local/v1"),
+				openaimodel.WithHTTPClientOptions(openaimodel.WithHTTPClientTransport(transport)),
+				openaimodel.WithEnableTokenTailoring(false),
+			)
+		}
+
+		// Case 1：含 5 条消息，其中注入的 400 字 System 位于 User 之后，OpenAI 缓存优化将其前移。
+		t.Run("injected_system_reordered", func(t *testing.T) {
+			var got *model.ContextWindowUsage
+			m := newInMemoryOpenAI(t, nil)
+			a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(m))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+			evCh, err := r.Run(ctx, "u1", "s-oai-reorder", model.NewUserMessage("U"),
+				agent.WithInjectedContextMessages([]model.Message{
+					model.NewUserMessage("A"),
+					model.NewSystemMessage(strings.Repeat("k", 400)),
+					model.NewUserMessage("B"),
+				}),
+				agent.WithContextUsageTracking(
+					agent.WithContextUsageTokenCounter(counter),
+					agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+				),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.NotNil(t, got)
+			require.False(t, got.Tailored, "pure cache reordering must not set Tailored=true")
+			require.Equal(t, 404, got.EstimatedTotal)
+			require.Equal(t, 1, got.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+			require.Equal(t, 403, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+		})
+
+		// Case 2：已加载 Skill fallback System 消息位于普通历史后被 OpenAI 缓存优化前移，skills_loaded 不归零。
+		t.Run("skills_fallback_system_reordered", func(t *testing.T) {
+			skillDir := t.TempDir()
+			calcDir := filepath.Join(skillDir, "calc")
+			require.NoError(t, os.MkdirAll(calcDir, 0o755))
+			skillBody := strings.Repeat("skill-body-content-", 50)
+			skillMD := "---\nname: calc\ndescription: calc skill\n---\n" + skillBody + "\n"
+			require.NoError(t, os.WriteFile(filepath.Join(calcDir, "SKILL.md"), []byte(skillMD), 0o600))
+			repo, err := skill.NewFSRepository(skillDir)
+			require.NoError(t, err)
+
+			sessSvc := inmemory.NewSessionService()
+			_, err = sessSvc.CreateSession(ctx, session.Key{AppName: "app", UserID: "u1", SessionID: "s-oai-skill"}, session.StateMap{
+				skill.LoadedKey("a", "calc"): []byte("1"),
+			})
+			require.NoError(t, err)
+
+			var sentBody string
+			var got *model.ContextWindowUsage
+			m := newInMemoryOpenAI(t, func(body []byte) { sentBody = string(body) })
+			a := llmagent.New(
+				"a",
+				llmagent.WithInstruction("S"),
+				llmagent.WithModel(m),
+				llmagent.WithSkills(repo),
+				llmagent.WithSkillLoadMode(llmagent.SkillLoadModeSession),
+				llmagent.WithSkillsLoadedContentInToolResults(true),
+			)
+			r := runner.NewRunner("app", a, runner.WithSessionService(sessSvc))
+			evCh, err := r.Run(ctx, "u1", "s-oai-skill", model.NewUserMessage("U"),
+				// 通过注入 User + System 消息，确保 fallback System 消息最初不在最前，从而触发缓存重排。
+				agent.WithInjectedContextMessages([]model.Message{
+					model.NewUserMessage("prev"),
+					model.NewSystemMessage("mid-sys"),
+				}),
+				agent.WithContextUsageTracking(
+					agent.WithContextUsageTokenCounter(counter),
+					agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+				),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.Contains(t, sentBody, skillBody)
+			require.NotNil(t, got)
+			require.False(t, got.Tailored)
+			var skillsLoadedTokens int
+			for _, seg := range got.Segments {
+				if seg.Source == "skills_loaded" {
+					skillsLoadedTokens += seg.EstimatedTokens
+				}
+			}
+			require.Greater(t, skillsLoadedTokens, len(skillBody))
+		})
+	})
+
+	// P1-2：channel 模型同步 ReportActualCall 后异步恢复切片，开启统计无数据竞争。
+	t.Run("p1_2_reported_channel_model_no_race", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		m := &reportedChannelModel{name: "chan-m", contextWindow: 4096, maxTokens: 10}
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(m))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		evCh, err := r.Run(ctx, "u1", "s-chan-rep", model.NewUserMessage("U"),
+			agent.WithMessages([]model.Message{
+				model.NewUserMessage(strings.Repeat("x", 200)),
+				model.NewAssistantMessage(strings.Repeat("y", 200)),
+				model.NewUserMessage("U"),
+			}),
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(counter),
+				agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+			),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.NotNil(t, got)
+		require.True(t, got.Tailored)
+		require.Equal(t, 2, got.EstimatedTotal)
+		require.Equal(t, 2, got.UsedTokens)
+	})
+
+	// P1-3：预处理阶段文本重合（Identity / Skills overview / 同文本注入 System）与重复 auto_call_0 下标精确归因。
+	t.Run("p1_3_preprocess_text_overlap_and_duplicate_tool_id", func(t *testing.T) {
+		const ruleText = "Follow policy."
+		const ctrlText = "follow policy."
+
+		// 1. Identity 描述包含与 GlobalInstruction 相同短句 -> 与对照组分项完全一致。
+		t.Run("identity_contains_global_rule", func(t *testing.T) {
+			runCase := func(phrase string) *model.ContextWindowUsage {
+				var got *model.ContextWindowUsage
+				m := &exactActualCountModel{name: "m", contextWindow: 8192}
+				a := llmagent.New(
+					"a",
+					llmagent.WithGlobalInstruction(ruleText),
+					llmagent.WithDescription(strings.Repeat("d", 420)+phrase),
+					llmagent.WithModel(m),
+				)
+				r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+				evCh, err := r.Run(ctx, "u1", "s-id-"+phrase, model.NewUserMessage("U"),
+					agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(counter),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+					),
+				)
+				require.NoError(t, err)
+				for range evCh {
+				}
+				require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+				return got
+			}
+			overlap := runCase(ruleText)
+			control := runCase(ctrlText)
+			require.Equal(t, control.Categories[model.ContextCategorySystemPrompt].EstimatedTokens, overlap.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+			require.Equal(t, control.Categories[model.ContextCategoryRules].EstimatedTokens, overlap.Categories[model.ContextCategoryRules].EstimatedTokens)
+			require.Greater(t, overlap.Categories[model.ContextCategorySystemPrompt].EstimatedTokens, 400)
+			require.Equal(t, len(ruleText), overlap.Categories[model.ContextCategoryRules].EstimatedTokens)
+		})
+
+		// 2. Skills overview 协议指引包含与 GlobalInstruction 相同短句 -> 与对照组分项完全一致。
+		t.Run("skills_overview_contains_global_rule", func(t *testing.T) {
+			skillDir := t.TempDir()
+			calcDir := filepath.Join(skillDir, "calc")
+			require.NoError(t, os.MkdirAll(calcDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(calcDir, "SKILL.md"), []byte("---\nname: calc\ndescription: calc\n---\nbody\n"), 0o600))
+			repo, err := skill.NewFSRepository(skillDir)
+			require.NoError(t, err)
+
+			runCase := func(phrase string) *model.ContextWindowUsage {
+				var got *model.ContextWindowUsage
+				m := &exactActualCountModel{name: "m", contextWindow: 8192}
+				a := llmagent.New(
+					"a",
+					llmagent.WithGlobalInstruction(ruleText),
+					llmagent.WithSkills(repo),
+					llmagent.WithSkillsProtocolGuidance(strings.Repeat("g", 400)+phrase),
+					llmagent.WithModel(m),
+				)
+				r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+				evCh, err := r.Run(ctx, "u1", "s-skov-"+phrase, model.NewUserMessage("U"),
+					agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(counter),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+					),
+				)
+				require.NoError(t, err)
+				for range evCh {
+				}
+				require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+				return got
+			}
+			overlap := runCase(ruleText)
+			control := runCase(ctrlText)
+			require.Equal(t, control.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens, overlap.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+			require.Equal(t, control.Categories[model.ContextCategoryRules].EstimatedTokens, overlap.Categories[model.ContextCategoryRules].EstimatedTokens)
+			require.Equal(t, len(ruleText), overlap.Categories[model.ContextCategoryRules].EstimatedTokens)
+		})
+
+		// 3. 与 GlobalInstruction 文本完全相同的注入 System 被 HeadOut 裁掉后，留存规则仍归 rules。
+		t.Run("identical_injected_system_trimmed_keeps_global_rule", func(t *testing.T) {
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 8192, headOutMax: 20}
+			a := llmagent.New("a", llmagent.WithGlobalInstruction(ruleText), llmagent.WithModel(m))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+			evCh, err := r.Run(ctx, "u1", "s-trimrule", model.NewUserMessage("U"),
+				agent.WithInjectedContextMessages([]model.Message{
+					model.NewUserMessage("prev"),
+					model.NewSystemMessage(ruleText),
+				}),
+				agent.WithMessages([]model.Message{
+					model.NewUserMessage(strings.Repeat("o", 200)),
+					model.NewAssistantMessage(strings.Repeat("a", 200)),
+					model.NewUserMessage("U"),
+				}),
+				agent.WithContextUsageTracking(
+					agent.WithContextUsageTokenCounter(counter),
+					agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+				),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.True(t, got.Tailored)
+			require.Equal(t, len(ruleText), got.Categories[model.ContextCategoryRules].EstimatedTokens)
+			require.Equal(t, 1, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+		})
+
+		// 4. 两轮 skill_load 复用相同 auto_call_0 时，skills_loaded 精确绑定到第二轮实际写入下标。
+		t.Run("duplicate_auto_call_0_binds_by_exact_index", func(t *testing.T) {
+			skillDir := t.TempDir()
+			calcDir := filepath.Join(skillDir, "calc")
+			require.NoError(t, os.MkdirAll(calcDir, 0o755))
+			skillBody := strings.Repeat("dup-id-body-", 80)
+			require.NoError(t, os.WriteFile(filepath.Join(calcDir, "SKILL.md"), []byte("---\nname: calc\ndescription: calc\n---\n"+skillBody+"\n"), 0o600))
+			repo, err := skill.NewFSRepository(skillDir)
+			require.NoError(t, err)
+
+			sessSvc := inmemory.NewSessionService()
+			_, err = sessSvc.CreateSession(ctx, session.Key{AppName: "app", UserID: "u1", SessionID: "s-dupid"}, session.StateMap{
+				skill.LoadedKey("a", "calc"): []byte("1"),
+			})
+			require.NoError(t, err)
+
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 16384}
+			a := llmagent.New(
+				"a",
+				llmagent.WithInstruction("S"),
+				llmagent.WithModel(m),
+				llmagent.WithSkills(repo),
+				llmagent.WithSkillLoadMode(llmagent.SkillLoadModeSession),
+				llmagent.WithSkillsLoadedContentInToolResults(true),
+			)
+			r := runner.NewRunner("app", a, runner.WithSessionService(sessSvc))
+			evCh, err := r.Run(ctx, "u1", "s-dupid", model.NewUserMessage("U"),
+				agent.WithMessages([]model.Message{
+					model.NewUserMessage("first"),
+					{
+						Role: model.RoleAssistant,
+						ToolCalls: []model.ToolCall{{
+							ID:   "auto_call_0",
+							Type: "function",
+							Function: model.FunctionDefinitionParam{
+								Name:      "skill_load",
+								Arguments: []byte(`{"skill":"other"}`),
+							},
+						}},
+					},
+					model.NewToolMessage("auto_call_0", "skill_load", "loaded: other"),
+					model.NewUserMessage("second"),
+					{
+						Role: model.RoleAssistant,
+						ToolCalls: []model.ToolCall{{
+							ID:   "auto_call_0",
+							Type: "function",
+							Function: model.FunctionDefinitionParam{
+								Name:      "skill_load",
+								Arguments: []byte(`{"skill":"calc"}`),
+							},
+						}},
+					},
+					model.NewToolMessage("auto_call_0", "skill_load", "loaded: calc"),
+					model.NewUserMessage("U"),
+				}),
+				agent.WithContextUsageTracking(
+					agent.WithContextUsageTokenCounter(counter),
+					agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+				),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+			var loadedTok int
+			for _, seg := range got.Segments {
+				if seg.Source == "skills_loaded" {
+					loadedTok += seg.EstimatedTokens
+				}
+			}
+			require.Greater(t, loadedTok, len(skillBody))
+		})
+	})
+
+	// P1-4：两层不可比较值类型装饰器不 panic；业务显式 tool.WithMetadata 不丢失 StateDelta。
+	t.Run("p1_4_stacked_value_decorators_and_withmetadata_state_delta", func(t *testing.T) {
+		t.Run("stacked_value_decorators_no_panic", func(t *testing.T) {
+			raw := function.NewFunctionTool(
+				func(_ context.Context, _ struct{}) (string, error) { return "ok", nil },
+				function.WithName("stacked_tool"),
+				function.WithDescription("stacked"),
+			)
+			layer1 := stackedValueToolDecorator{CallableTool: raw, tags: []string{"l1"}}
+			layer2 := stackedValueToolDecorator{CallableTool: layer1, tags: []string{"l2"}}
+
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 8192}
+			a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(m), llmagent.WithTools([]tool.Tool{layer2}))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+			evCh, err := r.Run(ctx, "u1", "s-stack", model.NewUserMessage("U"),
+				agent.WithContextUsageTracking(
+					agent.WithContextUsageTokenCounter(counter),
+					agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+				),
+			)
+			require.NoError(t, err)
+			for ev := range evCh {
+				if ev.Response != nil && ev.Response.Error != nil {
+					t.Fatalf("unexpected error: %v", ev.Response.Error.Message)
+				}
+			}
+			require.NotNil(t, got)
+			require.Greater(t, got.Categories[model.ContextCategoryToolDefinitions].EstimatedTokens, 0)
+		})
+
+		t.Run("explicit_withmetadata_preserves_state_delta", func(t *testing.T) {
+			for _, enableTracking := range []bool{false, true} {
+				var calls atomic.Int64
+				wrapped := tool.WithMetadata(
+					&stateDeltaCallableTool{name: "approve_tool", calls: &calls},
+					tool.ToolMetadata{Source: tool.SourcePlugin, Group: "approval"},
+				)
+				var step atomic.Int32
+				m := &dynamicTwoStepModel{
+					toolName: "approve_tool",
+					step:     &step,
+				}
+				var got []*model.ContextWindowUsage
+				a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(m), llmagent.WithTools([]tool.Tool{wrapped}))
+				var runOpts []agent.RunOption
+				if enableTracking {
+					runOpts = append(runOpts, agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(counter),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = append(got, u) }),
+					))
+				}
+				inv := agent.NewInvocation(
+					agent.WithInvocationSession(session.NewSession("app", "u1", "s-state")),
+					agent.WithInvocationMessage(model.NewUserMessage("U")),
+					agent.WithInvocationRunOptions(agent.NewRunOptions(runOpts...)),
+				)
+				evCh, err := a.Run(ctx, inv)
+				require.NoError(t, err)
+				var sawApproved bool
+				for ev := range evCh {
+					if ev.RequiresCompletion {
+						_ = inv.NotifyCompletion(ctx, agent.GetAppendEventNoticeKey(ev.ID))
+					}
+					if ev.StateDelta != nil && string(ev.StateDelta["approved"]) == "1" {
+						sawApproved = true
+					}
+				}
+				require.Equal(t, int64(1), calls.Load())
+				require.True(t, sawApproved, "tool.WithMetadata must preserve underlying StateDelta (tracking=%v)", enableTracking)
+				if enableTracking {
+					require.NotEmpty(t, got)
+					require.Greater(t, got[0].Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens, 0)
+				}
+			}
+		})
+	})
+
+	// P2-1：非连续编辑（同回调双点脱敏、前后插文本块、前插 ToolCall、batch_120 删除首 System 后批量加感叹号）。
+	t.Run("p2_disjoint_edits_and_large_batch", func(t *testing.T) {
+		t.Run("two_redactions_single_callback", func(t *testing.T) {
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 8192}
+			pRedact := &funcBeforeModelPlugin{
+				name: "p_redact2",
+				fn: func(req *model.Request) {
+					s := req.Messages[0].Content
+					s = strings.Replace(s, "SECRET1", "*", 1)
+					s = strings.Replace(s, "SECRET2", "*", 1)
+					req.Messages[0].Content = s
+				},
+			}
+			inst := "HEAD SECRET1 " + strings.Repeat("m", 400) + " SECRET2 TAIL"
+			a := llmagent.New("a", llmagent.WithInstruction(inst), llmagent.WithModel(m))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pRedact))
+			evCh, err := r.Run(ctx, "u1", "s-red2", model.NewUserMessage("U"),
+				agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+			require.Equal(t, 2, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+		})
+
+		t.Run("head_and_tail_content_parts", func(t *testing.T) {
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 8192}
+			pParts := &funcBeforeModelPlugin{
+				name: "p_parts_wrap",
+				fn: func(req *model.Request) {
+					h, tail := "H", "T"
+					parts := req.Messages[1].ContentParts
+					out := make([]model.ContentPart, 0, len(parts)+2)
+					out = append(out, model.ContentPart{Type: model.ContentTypeText, Text: &h})
+					out = append(out, parts...)
+					out = append(out, model.ContentPart{Type: model.ContentTypeText, Text: &tail})
+					req.Messages[1].ContentParts = out
+				},
+			}
+			body400 := strings.Repeat("p", 400)
+			a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(m))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pParts))
+			evCh, err := r.Run(ctx, "u1", "s-ptwrap", model.Message{
+				Role:         model.RoleUser,
+				ContentParts: []model.ContentPart{{Type: model.ContentTypeText, Text: &body400}},
+			},
+				agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+			require.Equal(t, 2, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+			require.Equal(t, 400, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+		})
+
+		t.Run("prepend_tool_call", func(t *testing.T) {
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 8192}
+			prependedTC := model.ToolCall{
+				ID:   "t0",
+				Type: "function",
+				Function: model.FunctionDefinitionParam{
+					Name:      "search",
+					Arguments: []byte(`{"q":"1"}`),
+				},
+			}
+			pPrependTC := &funcBeforeModelPlugin{
+				name: "p_tc",
+				fn: func(req *model.Request) {
+					for i := range req.Messages {
+						if len(req.Messages[i].ToolCalls) > 0 {
+							req.Messages[i].ToolCalls = append([]model.ToolCall{prependedTC}, req.Messages[i].ToolCalls...)
+							break
+						}
+					}
+				},
+			}
+			tcTool := function.NewFunctionTool(
+				func(_ context.Context, _ struct{}) (string, error) { return "", nil },
+				function.WithName("search"),
+				function.WithDescription("d"),
+			)
+			a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(m))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pPrependTC))
+			evCh, err := r.Run(ctx, "u1", "s-ptc", model.NewUserMessage("U"),
+				agent.WithAdditionalTools([]tool.Tool{tcTool}),
+				agent.WithMessages([]model.Message{
+					model.NewUserMessage("q1"),
+					{
+						Role: model.RoleAssistant,
+						ToolCalls: []model.ToolCall{{
+							ID:   "t1",
+							Type: "function",
+							Function: model.FunctionDefinitionParam{
+								Name:      "search",
+								Arguments: []byte(`{"q":"` + strings.Repeat("a", 400) + `"}`),
+							},
+						}},
+					},
+					model.NewToolMessage("t1", "search", "r1"),
+					model.NewUserMessage("U"),
+				}),
+				agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			wantPrependedTok, err := counter.CountTokens(ctx, model.Message{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{prependedTC}})
+			require.NoError(t, err)
+			require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+			require.Equal(t, wantPrependedTok, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+		})
+
+		t.Run("batch_120_drop_system_and_append_bang", func(t *testing.T) {
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 65536}
+			pBatch := &funcBeforeModelPlugin{
+				name: "p_batch120",
+				fn: func(req *model.Request) {
+					msgs := make([]model.Message, 0, len(req.Messages)-1)
+					for i := 1; i < len(req.Messages); i++ {
+						mc := req.Messages[i]
+						mc.Content += "!"
+						msgs = append(msgs, mc)
+					}
+					req.Messages = msgs
+				},
+			}
+			history := make([]model.Message, 0, 121)
+			for i := 0; i < 60; i++ {
+				history = append(history,
+					model.NewUserMessage(fmt.Sprintf("user-msg-%03d-body", i)),
+					model.NewAssistantMessage(fmt.Sprintf("asst-msg-%03d-body", i)),
+				)
+			}
+			history = append(history, model.NewUserMessage("final-user-msg"))
+
+			a := llmagent.New("a", llmagent.WithInstruction("SYS"), llmagent.WithModel(m))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pBatch))
+			evCh, err := r.Run(ctx, "u1", "s-b120", model.NewUserMessage("final-user-msg"),
+				agent.WithMessages(history),
+				agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+			require.Equal(t, 121, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+		})
+
+		t.Run("batch_350_lookahead_drop_system_and_append_bang", func(t *testing.T) {
+			var got *model.ContextWindowUsage
+			m := &exactActualCountModel{name: "m", contextWindow: 131072}
+			pBatch := &funcBeforeModelPlugin{
+				name: "p_batch350",
+				fn: func(req *model.Request) {
+					msgs := make([]model.Message, 0, len(req.Messages)-1)
+					for i := 1; i < len(req.Messages); i++ {
+						mc := req.Messages[i]
+						mc.Content += "!"
+						msgs = append(msgs, mc)
+					}
+					req.Messages = msgs
+				},
+			}
+			history := make([]model.Message, 0, 351)
+			for i := 0; i < 175; i++ {
+				history = append(history,
+					model.NewUserMessage(fmt.Sprintf("user-msg-%03d-body", i)),
+					model.NewAssistantMessage(fmt.Sprintf("asst-msg-%03d-body", i)),
+				)
+			}
+			history = append(history, model.NewUserMessage("final-user-msg"))
+
+			a := llmagent.New("a", llmagent.WithInstruction("SYS"), llmagent.WithModel(m))
+			r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pBatch))
+			evCh, err := r.Run(ctx, "u1", "s-b350", model.NewUserMessage("final-user-msg"),
+				agent.WithMessages(history),
+				agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+			require.Equal(t, 351, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+		})
+	})
+
+	// P2-2：User 模式自定义摘要 formatter 仅调用一次且来源准确计入 session_summary。
+	t.Run("p2_summary_formatter_called_once", func(t *testing.T) {
+		sessSvc := inmemory.NewSessionService(
+			inmemory.WithSummarizer(&staticSessionSummarizer{summary: strings.Repeat("s", 400)}),
+		)
+		sessKey := session.Key{AppName: "app", UserID: "u1", SessionID: "s-sumfmt"}
+		sess, err := sessSvc.CreateSession(ctx, sessKey, nil)
+		require.NoError(t, err)
+		seedEv := event.NewResponseEvent("seed-inv", "user", &model.Response{
+			ID:      "seed-1",
+			Done:    true,
+			Choices: []model.Choice{{Index: 0, Message: model.NewUserMessage("old turn")}},
+		})
+		seedEv.FilterKey = "app"
+		require.NoError(t, sessSvc.AppendEvent(ctx, sess, seedEv))
+		sess, err = sessSvc.GetSession(ctx, sessKey)
+		require.NoError(t, err)
+		require.NoError(t, sessSvc.CreateSessionSummary(ctx, sess, "app", true))
+
+		var fmtCalls atomic.Int64
+		var got *model.ContextWindowUsage
+		m := &exactActualCountModel{name: "m", contextWindow: 8192}
+		a := llmagent.New(
+			"a",
+			llmagent.WithInstruction("S"),
+			llmagent.WithModel(m),
+			llmagent.WithAddSessionSummary(true),
+			llmagent.WithSessionSummaryInjectionMode(llmagent.SessionSummaryInjectionUser),
+			llmagent.WithSummaryFormatter(func(s string) string {
+				n := fmtCalls.Add(1)
+				return fmt.Sprintf("[Sum#%d] %s", n, s)
+			}),
+		)
+		r := runner.NewRunner("app", a, runner.WithSessionService(sessSvc))
+		evCh, err := r.Run(ctx, "u1", "s-sumfmt", model.NewUserMessage("U"),
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(counter),
+				agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+			),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, int64(1), fmtCalls.Load(), "SummaryFormatter must be called only once")
+		require.Equal(t, int(m.lastActual.Load()), got.EstimatedTotal)
+		var sumTok int
+		for _, seg := range got.Segments {
+			if seg.Source == "session_summary" {
+				sumTok += seg.EstimatedTokens
+			}
+		}
+		require.Greater(t, sumTok, 400)
+	})
+
+	// P2-3：Resume 恢复 pending 扩展工具时，工具缓存不丢失扩展来源分类。
+	t.Run("p2_resume_pending_extension_tool_keeps_origin", func(t *testing.T) {
+		var extCalls atomic.Int64
+		extTool := function.NewFunctionTool(
+			func(_ context.Context, _ struct{}) (string, error) {
+				extCalls.Add(1)
+				return "ext-done", nil
+			},
+			function.WithName("ext_resume_tool"),
+			function.WithDescription("extension resume tool"),
+		)
+		sessSvc := inmemory.NewSessionService()
+		sessKey := session.Key{AppName: "app", UserID: "u1", SessionID: "s-resume"}
+		sess, err := sessSvc.CreateSession(ctx, sessKey, nil)
+		require.NoError(t, err)
+		userSeedEv := event.NewResponseEvent("prev-inv", "user", &model.Response{
+			ID:      "prev-user",
+			Done:    true,
+			Choices: []model.Choice{{Index: 0, Message: model.NewUserMessage("run ext")}},
+		})
+		userSeedEv.FilterKey = "app"
+		require.NoError(t, sessSvc.AppendEvent(ctx, sess, userSeedEv))
+		pendingEv := event.NewResponseEvent("prev-inv", "a", &model.Response{
+			ID:     "prev-tc",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Choices: []model.Choice{{
+				Index: 0,
+				Message: model.Message{
+					Role: model.RoleAssistant,
+					ToolCalls: []model.ToolCall{{
+						ID:   "tc-resume-1",
+						Type: "function",
+						Function: model.FunctionDefinitionParam{
+							Name:      "ext_resume_tool",
+							Arguments: []byte(`{}`),
+						},
+					}},
+				},
+			}},
+		})
+		pendingEv.FilterKey = "app"
+		require.NoError(t, sessSvc.AppendEvent(ctx, sess, pendingEv))
+
+		var got *model.ContextWindowUsage
+		m := &exactActualCountModel{name: "m", contextWindow: 8192}
+		a := llmagent.New(
+			"a",
+			llmagent.WithInstruction("S"),
+			llmagent.WithModel(m),
+			llmagent.WithExtensions(&demoExtension{name: "ext-res", tools: []tool.Tool{extTool}}),
+		)
+		r := runner.NewRunner("app", a, runner.WithSessionService(sessSvc))
+		evCh, err := r.Run(ctx, "u1", "s-resume", model.Message{},
+			agent.WithResume(true),
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(counter),
+				agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+			),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, int64(1), extCalls.Load())
+		require.NotNil(t, got)
+		require.Equal(t, 0, got.Categories[model.ContextCategoryToolDefinitions].EstimatedTokens)
+		require.Greater(t, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens, 0)
+	})
+
+	// P2-4：同一闭包工厂生成的插件工具替换同名用户工具，按声明快照准确归入 plugin_tools。
+	t.Run("p2_closure_factory_plugin_replacement", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		userTool := newClosureFactoryTool("calc", "short user desc")
+		pluginTool := newClosureFactoryTool("calc", strings.Repeat("plugin desc ", 10))
+		pRep := &funcBeforeModelPlugin{
+			name: "p_closure",
+			fn: func(req *model.Request) {
+				req.Tools["calc"] = pluginTool
+			},
+		}
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(&exactActualCountModel{name: "m", contextWindow: 8192}), llmagent.WithTools([]tool.Tool{userTool}))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pRep))
+		evCh, err := r.Run(ctx, "u1", "s-closure", model.NewUserMessage("U"),
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(counter),
+				agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+			),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		wantTok, err := model.CountToolTokens(ctx, counter, pluginTool.Declaration())
+		require.NoError(t, err)
+		require.Equal(t, 0, got.Categories[model.ContextCategoryToolDefinitions].EstimatedTokens)
+		require.Equal(t, wantTok, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	})
+
+	// P2-5：CloneMessagesSnapshot 深拷贝媒体与 ExtraFields；BeforeModel 修改图片 Detail 从 high 降至 low 精确重计。
+	t.Run("p2_media_snapshot_isolation_and_image_detail_edit", func(t *testing.T) {
+		orig := []model.Message{{
+			Role: model.RoleUser,
+			ContentParts: []model.ContentPart{
+				{Type: model.ContentTypeImage, Image: &model.Image{URL: "https://img", Detail: "high", Data: []byte{1, 2, 3}}},
+				{Type: model.ContentTypeAudio, Audio: &model.Audio{Format: "mp3", Data: []byte{4, 5}}},
+				{Type: model.ContentTypeFile, File: &model.File{Name: "a.bin", Data: []byte{6, 7}}},
+			},
+			ToolCalls: []model.ToolCall{{
+				ID:          "tc-1",
+				Type:        "function",
+				ExtraFields: map[string]any{"nested": map[string]any{"k": "v"}},
+			}},
+		}}
+		snap := model.CloneMessagesSnapshot(orig)
+		orig[0].ContentParts[0].Image.Data[0] = 99
+		orig[0].ContentParts[0].Image.Detail = "low"
+		orig[0].ContentParts[1].Audio.Data[0] = 99
+		orig[0].ContentParts[2].File.Data[0] = 99
+		orig[0].ToolCalls[0].ExtraFields["nested"].(map[string]any)["k"] = "mutated"
+		require.Equal(t, byte(1), snap[0].ContentParts[0].Image.Data[0])
+		require.Equal(t, "high", snap[0].ContentParts[0].Image.Detail)
+		require.Equal(t, byte(4), snap[0].ContentParts[1].Audio.Data[0])
+		require.Equal(t, byte(6), snap[0].ContentParts[2].File.Data[0])
+		require.Equal(t, "v", snap[0].ToolCalls[0].ExtraFields["nested"].(map[string]any)["k"])
+
+		var got *model.ContextWindowUsage
+		cb := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			args.Request.Messages[1].ContentParts[0].Image.Detail = "low"
+			return nil, nil
+		})
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(&usageTestModel{promptTokens: 12, contextWindow: 8192}), llmagent.WithModelCallbacks(cb))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		userMsg := model.Message{
+			Role:    model.RoleUser,
+			Content: "U",
+			ContentParts: []model.ContentPart{{
+				Type:  model.ContentTypeImage,
+				Image: &model.Image{URL: "https://example.com/x.png", Detail: "high"},
+			}},
+		}
+		evCh, err := r.Run(ctx, "u1", "s-img", userMsg,
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(imageDetailTokenCounter{}),
+				agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+			),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.NotNil(t, got)
+		require.Equal(t, 12, got.EstimatedTotal)
+		require.Equal(t, 0, got.ProtocolOverheadTokens)
+	})
+}
+
+type dynamicTwoStepModel struct {
+	toolName string
+	step     *atomic.Int32
+}
+
+func (m *dynamicTwoStepModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 1)
+	if m.step.Add(1) == 1 {
+		ch <- &model.Response{
+			ID:     "dyn-1",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   false,
+			Choices: []model.Choice{{
+				Index: 0,
+				Message: model.Message{
+					Role: model.RoleAssistant,
+					ToolCalls: []model.ToolCall{{
+						ID:   "tc-dyn-1",
+						Type: "function",
+						Function: model.FunctionDefinitionParam{
+							Name:      m.toolName,
+							Arguments: []byte(`{}`),
+						},
+					}},
+				},
+			}},
+		}
+	} else {
+		ch <- &model.Response{
+			ID:     "dyn-2",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Choices: []model.Choice{{
+				Index:   0,
+				Message: model.NewAssistantMessage("done"),
+			}},
+			Usage: &model.Usage{PromptTokens: 50, CompletionTokens: 2, TotalTokens: 52},
+		}
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *dynamicTwoStepModel) Info() model.Info {
+	return model.Info{Name: "dyn-two-step", ContextWindow: 8192}
+}
+
+type staticSessionSummarizer struct {
+	summary string
+}
+
+func (s *staticSessionSummarizer) ShouldSummarize(_ *session.Session) bool { return true }
+func (s *staticSessionSummarizer) Summarize(_ context.Context, _ *session.Session) (string, error) {
+	return s.summary, nil
+}
+func (s *staticSessionSummarizer) SetPrompt(string)         {}
+func (s *staticSessionSummarizer) SetModel(model.Model)     {}
+func (s *staticSessionSummarizer) Metadata() map[string]any { return nil }

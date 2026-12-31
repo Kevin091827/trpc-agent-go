@@ -95,7 +95,6 @@ func (p *IdentityRequestProcessor) ProcessRequest(
 	}
 
 	if identityContent != "" {
-		added := false
 		// Find existing system message or create new one
 		systemMsgIndex := findSystemMessageIndex(req.Messages)
 		if systemMsgIndex >= 0 {
@@ -103,7 +102,16 @@ func (p *IdentityRequestProcessor) ProcessRequest(
 			if !containsIdentity(req.Messages[systemMsgIndex].Content, identityContent) {
 				// Prepend identity to existing system message
 				req.Messages[systemMsgIndex].Content = identityContent + "\n\n" + req.Messages[systemMsgIndex].Content
-				added = true
+				if collector := contextusage.FromInvocation(invocation); collector != nil {
+					collector.RecordPrependMessageContentAt(
+						systemMsgIndex,
+						req.Messages[systemMsgIndex],
+						len(identityContent)+2,
+						model.ContextCategorySystemPrompt,
+						"identity",
+						"",
+					)
+				}
 				log.DebugContext(
 					ctx,
 					"Identity request processor: prepended identity to "+
@@ -114,16 +122,13 @@ func (p *IdentityRequestProcessor) ProcessRequest(
 			// No existing system message, create new one
 			identityMsg := model.NewSystemMessage(identityContent)
 			req.Messages = append([]model.Message{identityMsg}, req.Messages...)
-			added = true
+			if collector := contextusage.FromInvocation(invocation); collector != nil {
+				collector.RecordInsertMessagesAt(0, []model.Message{identityMsg}, model.ContextCategorySystemPrompt, "identity", "")
+			}
 			log.DebugContext(
 				ctx,
 				"Identity request processor: added identity message",
 			)
-		}
-		if added {
-			if collector := contextusage.FromInvocation(invocation); collector != nil {
-				collector.RecordText(model.ContextCategorySystemPrompt, "identity", "", identityContent)
-			}
 		}
 	}
 

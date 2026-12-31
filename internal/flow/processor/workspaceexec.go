@@ -130,27 +130,25 @@ func (p *WorkspaceExecRequestProcessor) ProcessRequest(
 		return
 	}
 
-	added := false
 	idx := findSystemMessageIndex(req.Messages)
 	if idx >= 0 {
 		sys := &req.Messages[idx]
 		if !hasWorkspaceExecGuidance(sys.Content) {
+			prevLen := len(sys.Content)
 			if sys.Content != "" {
 				sys.Content += "\n\n" + guidance
 			} else {
 				sys.Content = guidance
 			}
-			added = true
+			if collector := contextusage.FromInvocation(inv); collector != nil {
+				collector.RecordAppendMessageContentAt(idx, *sys, prevLen, model.ContextCategorySystemPrompt, "workspace_exec", "")
+			}
 		}
 	} else {
-		req.Messages = append([]model.Message{
-			model.NewSystemMessage(guidance),
-		}, req.Messages...)
-		added = true
-	}
-	if added {
+		msg := model.NewSystemMessage(guidance)
+		req.Messages = append([]model.Message{msg}, req.Messages...)
 		if collector := contextusage.FromInvocation(inv); collector != nil {
-			collector.RecordText(model.ContextCategorySystemPrompt, "workspace_exec", "", guidance)
+			collector.RecordInsertMessagesAt(0, []model.Message{msg}, model.ContextCategorySystemPrompt, "workspace_exec", "")
 		}
 	}
 

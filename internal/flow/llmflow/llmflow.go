@@ -926,7 +926,11 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 		}
 		if !capturedObserved && response.Error == nil {
 			capturedObserved = true
-			collector.CaptureObservedMessages(llmRequest.Messages)
+			// 若上游模型（如 channel 模型）已同步通过 ReportActualCall 冻结实际消息快照，
+			// 则绝不再读取 llmRequest.Messages，避免与模型发送协程恢复切片并发竞争。
+			if !collector.HasActualMessages() {
+				collector.CaptureObservedMessages(llmRequest.Messages)
+			}
 		}
 		if response.IsPartial {
 			if pendingNonPartial != nil {
@@ -1286,6 +1290,9 @@ func (f *Flow) preprocess(
 	}
 	// Sanitize invalid tool calls in history to avoid poisoning future requests.
 	llmRequest.Messages = toolcall.SanitizeMessagesWithTools(llmRequest.Messages, llmRequest.Tools)
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		collector.SyncMessagesAfterSanitize(llmRequest.Messages)
+	}
 	return rebuildPlan
 }
 
@@ -1408,6 +1415,9 @@ func (f *Flow) rebuildRequestForContextCompaction(
 		rebuilt.Messages,
 		rebuilt.Tools,
 	)
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		collector.SyncMessagesAfterSanitize(rebuilt.Messages)
+	}
 	return rebuilt
 }
 

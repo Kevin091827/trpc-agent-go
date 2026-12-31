@@ -11,6 +11,7 @@ package tool
 
 import (
 	"context"
+	"reflect"
 )
 
 // Source 标识工具的来源分类，用于可观测性与上下文窗口占用归因。
@@ -53,10 +54,12 @@ type originalToolProvider interface {
 }
 
 // MetadataOf 读取工具 t 的来源元数据。
-// 若 t 实现了 MetadataProvider 则直接返回；若 t 通过 Original() 包装了底层工具，则逐层解包查找；
+// 若 t 实现了 MetadataProvider 则直接返回；若 t 通过 Original() 包装了底层工具，则安全逐层解包查找
+// （避免不可比较值类型直接 == 触发 panic，并限制最大解包深度防止自引用死循环）；
 // 若未附带任何元数据则返回零值。
 func MetadataOf(t Tool) ToolMetadata {
-	for cur := t; cur != nil; {
+	const maxUnwrapDepth = 64
+	for cur, depth := t, 0; cur != nil && depth < maxUnwrapDepth; depth++ {
 		if mp, ok := cur.(MetadataProvider); ok {
 			meta := mp.ToolMetadata()
 			if meta.Source != "" || meta.Group != "" {
@@ -68,12 +71,39 @@ func MetadataOf(t Tool) ToolMetadata {
 			break
 		}
 		next := orig.Original()
-		if next == cur {
+		if next == nil || sameToolRefSafe(cur, next) {
 			break
 		}
 		cur = next
 	}
 	return ToolMetadata{}
+}
+
+// sameToolRefSafe 仅对指针或可比较动态值执行安全自引用判等，绝不触发不可比较值 panic，也不读取业务私有字段。
+func sameToolRefSafe(a, b Tool) bool {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if !va.IsValid() || !vb.IsValid() || va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	if va.Comparable() && vb.Comparable() {
+		return va.Equal(vb)
+	}
+	return false
+}
+
+// UnwrapMetadata 若 t 是通过 WithMetadata 构造的透明元数据包装器，返回其底层原始工具与 true；
+// 否则原样返回 t 与 false（不解包业务自定义装饰器）。
+func UnwrapMetadata(t Tool) (Tool, bool) {
+	type metadataUnwrapper interface {
+		unwrapMetadataTool() Tool
+	}
+	if u, ok := t.(metadataUnwrapper); ok {
+		return u.unwrapMetadataTool(), true
+	}
+	return t, false
 }
 
 // WithMetadata 为任意工具附加显式 ToolMetadata，并严格保持与底层工具一致的接口能力
@@ -124,6 +154,10 @@ func (w *metadataToolBase) ToolMetadata() ToolMetadata {
 }
 
 func (w *metadataToolBase) Original() Tool {
+	return w.original
+}
+
+func (w *metadataToolBase) unwrapMetadataTool() Tool {
 	return w.original
 }
 

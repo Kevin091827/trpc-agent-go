@@ -50,19 +50,24 @@ func (p *OnDemandSessionRequestProcessor) ProcessRequest(
 		if strings.Contains(req.Messages[systemIdx].Content, onDemandSessionOverview) {
 			return
 		}
+		prevLen := len(req.Messages[systemIdx].Content)
 		if req.Messages[systemIdx].Content == "" {
 			req.Messages[systemIdx].Content = onDemandSessionOverview
 		} else {
 			req.Messages[systemIdx].Content += "\n\n" + onDemandSessionOverview
 		}
+		if collector := contextusage.FromInvocation(inv); collector != nil {
+			collector.RecordAppendMessageContentAt(systemIdx, req.Messages[systemIdx], prevLen, model.ContextCategorySystemPrompt, "ondemand_session", "")
+		}
 	} else {
+		msg := model.NewSystemMessage(onDemandSessionOverview)
 		req.Messages = append(
-			[]model.Message{model.NewSystemMessage(onDemandSessionOverview)},
+			[]model.Message{msg},
 			req.Messages...,
 		)
-	}
-	if collector := contextusage.FromInvocation(inv); collector != nil {
-		collector.RecordText(model.ContextCategorySystemPrompt, "ondemand_session", "", onDemandSessionOverview)
+		if collector := contextusage.FromInvocation(inv); collector != nil {
+			collector.RecordInsertMessagesAt(0, []model.Message{msg}, model.ContextCategorySystemPrompt, "ondemand_session", "")
+		}
 	}
 
 	agent.EmitEvent(ctx, inv, ch, event.New(

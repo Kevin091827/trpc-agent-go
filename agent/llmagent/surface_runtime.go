@@ -258,7 +258,11 @@ func (a *LLMAgent) InvocationToolSurface(
 	// skills, session recall, await_user_reply and transfer) so
 	// earlier-wins dedup also protects later framework declarations
 	// from extension name collisions.
-	collectOrigins := inv != nil && inv.ContextUsageCollector() != nil
+	// 在开启上下文用量统计（含 Resume 恢复 pending 工具阶段早于 Collector 挂载的情形）时，
+	// 随工具去重快照一并记录胜出的扩展工具来源，关闭态保持零额外分配。
+	collectOrigins := inv != nil && len(options.extensionToolOrigins) > 0 &&
+		(inv.ContextUsageCollector() != nil ||
+			agent.MergeContextUsageConfig(options.ContextUsage, inv.RunOptions.ContextUsage).Enabled)
 	allTools, selectedOrigins := appendExtensionToolsWithOrigins(allTools, &options, collectOrigins)
 	if collectOrigins {
 		contextusage.SetSelectedExtensionToolMetadata(inv, selectedOrigins)

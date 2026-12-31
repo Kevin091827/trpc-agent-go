@@ -86,7 +86,7 @@ func (p *PlanningRequestProcessor) ProcessRequest(
 			instructionMsg := model.NewSystemMessage(planningInstruction)
 			req.Messages = append([]model.Message{instructionMsg}, req.Messages...)
 			if collector := contextusage.FromInvocation(invocation); collector != nil {
-				collector.RecordText(model.ContextCategorySystemPrompt, "planning", "", planningInstruction)
+				collector.RecordInsertMessagesAt(0, []model.Message{instructionMsg}, model.ContextCategorySystemPrompt, "planning", "")
 			}
 			log.DebugContext(
 				ctx,

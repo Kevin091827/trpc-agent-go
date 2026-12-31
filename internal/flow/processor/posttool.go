@@ -95,16 +95,28 @@ func (p *PostToolRequestProcessor) ProcessRequest(
 
 	systemMsgIndex := findSystemMessageIndex(req.Messages)
 	if systemMsgIndex >= 0 {
+		prevLen := len(req.Messages[systemMsgIndex].Content)
 		req.Messages[systemMsgIndex].Content += "\n\n" + p.prompt
+		if collector := contextusage.FromInvocation(invocation); collector != nil {
+			collector.RecordAppendMessageContentAt(
+				systemMsgIndex,
+				req.Messages[systemMsgIndex],
+				prevLen,
+				model.ContextCategorySystemPrompt,
+				"post_tool",
+				"",
+			)
+		}
 	} else {
 		// No system message exists; prepend one.
+		msg := model.Message{Role: model.RoleSystem, Content: p.prompt}
 		req.Messages = append(
-			[]model.Message{{Role: model.RoleSystem, Content: p.prompt}},
+			[]model.Message{msg},
 			req.Messages...,
 		)
-	}
-	if collector := contextusage.FromInvocation(invocation); collector != nil {
-		collector.RecordText(model.ContextCategorySystemPrompt, "post_tool", "", p.prompt)
+		if collector := contextusage.FromInvocation(invocation); collector != nil {
+			collector.RecordInsertMessagesAt(0, []model.Message{msg}, model.ContextCategorySystemPrompt, "post_tool", "")
+		}
 	}
 }
 

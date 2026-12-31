@@ -205,8 +205,11 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 	repo skill.Repository,
 ) []string {
 	loaded := p.getLoadedSkills(inv)
+	collector := contextusage.FromInvocation(inv)
 	if len(loaded) == 0 {
-		p.removeLoadedContextMessage(req)
+		if removedIdx := p.removeLoadedContextMessage(req); removedIdx >= 0 && collector != nil {
+			collector.RecordRemoveMessageAt(removedIdx)
+		}
 		return nil
 	}
 	sort.Strings(loaded) // stable prompt order
@@ -217,7 +220,6 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		toolCalls,
 	)
 
-	collector := contextusage.FromInvocation(inv)
 	materialized := make(map[string]struct{}, len(lastToolMsgIdx))
 	for skillName, idx := range lastToolMsgIdx {
 		if idx < 0 || idx >= len(req.Messages) {
@@ -239,22 +241,23 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		materialized[skillName] = struct{}{}
 		if collector != nil && out != "" {
 			origBase := strings.TrimSpace(origContent)
-			// 区分整体替换短结果（如 "loaded: <name>"）与保留原前缀的追加模式，避免错扣前缀字节。
+			// 按实际写入下标 idx 直接记录替换或追加，避免多轮复用相同 ToolID（如 auto_call_0）误配。
 			if origBase == "" || isLoadedToolStub(origBase, skillName) || !strings.HasPrefix(out, origBase) {
-				collector.RecordToolResultReplacement(
+				collector.RecordReplaceMessageContentAt(
+					idx,
+					*msg,
 					model.ContextCategorySkillsMCPPlugin,
 					"skills_loaded",
 					skillName,
-					msg.ToolID,
-					out,
 				)
-			} else if added := out[len(origBase):]; added != "" {
-				collector.RecordToolResultInjection(
+			} else if len(out) > len(origBase) {
+				collector.RecordAppendMessageContentAt(
+					idx,
+					*msg,
+					len(origBase),
 					model.ContextCategorySkillsMCPPlugin,
 					"skills_loaded",
 					skillName,
-					msg.ToolID,
-					added,
 				)
 			}
 		}
@@ -268,20 +271,35 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		materialized,
 	)
 	if fallbackContent == "" {
-		p.removeLoadedContextMessage(req)
+		if removedIdx := p.removeLoadedContextMessage(req); removedIdx >= 0 && collector != nil {
+			collector.RecordRemoveMessageAt(removedIdx)
+		}
 	} else if p.skipFallbackOnSessionSummary &&
 		hasSessionSummary(inv) &&
 		!hasCompactedToolResultMessages(inv) {
-		p.removeLoadedContextMessage(req)
+		if removedIdx := p.removeLoadedContextMessage(req); removedIdx >= 0 && collector != nil {
+			collector.RecordRemoveMessageAt(removedIdx)
+		}
 	} else {
-		p.upsertLoadedContextMessage(req, fallbackContent)
-		if collector != nil {
-			collector.RecordText(
-				model.ContextCategorySkillsMCPPlugin,
-				"skills_loaded",
-				"",
-				fallbackContent,
-			)
+		upsertIdx, replaced := p.upsertLoadedContextMessage(req, fallbackContent)
+		if collector != nil && upsertIdx >= 0 && upsertIdx < len(req.Messages) {
+			if replaced {
+				collector.RecordReplaceMessageContentAt(
+					upsertIdx,
+					req.Messages[upsertIdx],
+					model.ContextCategorySkillsMCPPlugin,
+					"skills_loaded",
+					"",
+				)
+			} else {
+				collector.RecordInsertMessagesAt(
+					upsertIdx,
+					[]model.Message{req.Messages[upsertIdx]},
+					model.ContextCategorySkillsMCPPlugin,
+					"skills_loaded",
+					"",
+				)
+			}
 		}
 	}
 	return loaded
@@ -625,35 +643,37 @@ func (p *SkillsToolResultRequestProcessor) appendSkillPathHints(
 func (p *SkillsToolResultRequestProcessor) upsertLoadedContextMessage(
 	req *model.Request,
 	content string,
-) {
+) (int, bool) {
 	if req == nil {
-		return
+		return -1, false
 	}
 	text := strings.TrimSpace(content)
 	if text == "" {
 		p.removeLoadedContextMessage(req)
-		return
+		return -1, false
 	}
 	idx := findLoadedContextMessageIndex(req.Messages)
 	if idx >= 0 {
 		req.Messages[idx].Content = text
-		return
+		return idx, true
 	}
 	msg := model.NewSystemMessage(text)
-	insertAfterLastSystemMessage(req, msg)
+	insertIdx := insertAfterLastSystemMessage(req, msg)
+	return insertIdx, false
 }
 
 func (p *SkillsToolResultRequestProcessor) removeLoadedContextMessage(
 	req *model.Request,
-) {
+) int {
 	if req == nil || len(req.Messages) == 0 {
-		return
+		return -1
 	}
 	idx := findLoadedContextMessageIndex(req.Messages)
 	if idx < 0 {
-		return
+		return -1
 	}
 	req.Messages = append(req.Messages[:idx], req.Messages[idx+1:]...)
+	return idx
 }
 
 func findLoadedContextMessageIndex(msgs []model.Message) int {
@@ -671,20 +691,22 @@ func findLoadedContextMessageIndex(msgs []model.Message) int {
 func insertAfterLastSystemMessage(
 	req *model.Request,
 	msg model.Message,
-) {
+) int {
 	if req == nil {
-		return
+		return -1
 	}
 	systemMsgIndex := findLastSystemMessageIndex(req.Messages)
 	if systemMsgIndex >= 0 {
+		insertIdx := systemMsgIndex + 1
 		req.Messages = append(
-			req.Messages[:systemMsgIndex+1],
+			req.Messages[:insertIdx],
 			append([]model.Message{msg},
-				req.Messages[systemMsgIndex+1:]...)...,
+				req.Messages[insertIdx:]...)...,
 		)
-		return
+		return insertIdx
 	}
 	req.Messages = append([]model.Message{msg}, req.Messages...)
+	return 0
 }
 
 func (p *SkillsToolResultRequestProcessor) maybeOffloadLoadedSkills(

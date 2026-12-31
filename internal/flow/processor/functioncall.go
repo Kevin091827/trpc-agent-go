@@ -832,6 +832,29 @@ func (p *FunctionCallResponseProcessor) decorateToolCallResponseEvent(
 	return ev
 }
 
+// unwrapTransparentTool 逐层剥离框架透明包装器（NamedTool 与 tool.WithMetadata），
+// 不解包业务自定义装饰器，使底层 StateDelta / InnerTextMode / StructuredStreamErrors 等可选能力完整生效。
+func unwrapTransparentTool(tl tool.Tool) tool.Tool {
+	const maxDepth = 16
+	cur := tl
+	for depth := 0; cur != nil && depth < maxDepth; depth++ {
+		if named, ok := cur.(*itool.NamedTool); ok {
+			next := named.Original()
+			if next == nil {
+				break
+			}
+			cur = next
+			continue
+		}
+		if inner, ok := tool.UnwrapMetadata(cur); ok && inner != nil {
+			cur = inner
+			continue
+		}
+		break
+	}
+	return cur
+}
+
 // attachStateDelta copies tool-provided state delta to the event.
 func (p *FunctionCallResponseProcessor) attachStateDelta(
 	inv *agent.Invocation,
@@ -843,10 +866,7 @@ func (p *FunctionCallResponseProcessor) attachStateDelta(
 	if tl == nil || choice == nil || ev == nil {
 		return
 	}
-	original := tl
-	if nameTool, ok := tl.(*itool.NamedTool); ok {
-		original = nameTool.Original()
-	}
+	original := unwrapTransparentTool(tl)
 	b := []byte(choice.Message.Content)
 	toolCallID := choice.Message.ToolID
 
@@ -1998,10 +2018,7 @@ func shouldRequestStructuredStreamErrors(tl tool.StreamableTool) bool {
 	if tl == nil {
 		return false
 	}
-	candidate := any(tl)
-	if namedTool, ok := tl.(*itool.NamedTool); ok {
-		candidate = namedTool.Original()
-	}
+	candidate := any(unwrapTransparentTool(tl))
 	pref, ok := candidate.(structuredStreamErrorOptIn)
 	return ok && pref.TRPCAgentGoStructuredStreamErrorsOptIn()
 }
@@ -2010,10 +2027,7 @@ func innerTextModeForTool(tl tool.StreamableTool) tool.InnerTextMode {
 	if tl == nil {
 		return tool.InnerTextModeInclude
 	}
-	candidate := any(tl)
-	if namedTool, ok := tl.(*itool.NamedTool); ok {
-		candidate = namedTool.Original()
-	}
+	candidate := any(unwrapTransparentTool(tl))
 	pref, ok := candidate.(innerTextModePreference)
 	if !ok {
 		return tool.InnerTextModeInclude
@@ -2499,10 +2513,7 @@ func toolPrefersSkipSummarization(tl tool.Tool) bool {
 	if tl == nil {
 		return false
 	}
-	original := tl
-	if nameTool, ok := tl.(*itool.NamedTool); ok {
-		original = nameTool.Original()
-	}
+	original := unwrapTransparentTool(tl)
 	if skipper, ok := original.(summarizationSkipper); ok {
 		return skipper.SkipSummarization()
 	}

@@ -104,11 +104,7 @@ func (p *TimeRequestProcessor) ProcessRequest(
 	timeContent := fmt.Sprintf("The current time is: %s", currentTime)
 
 	// Add time information to the system message.
-	if p.addTimeToSystemMessage(req, timeContent) {
-		if collector := contextusage.FromInvocation(invocation); collector != nil {
-			collector.RecordText(model.ContextCategorySystemPrompt, "time", "", timeContent)
-		}
-	}
+	p.addTimeToSystemMessageWithCollector(req, timeContent, contextusage.FromInvocation(invocation))
 }
 
 // SupportsContextCompactionRebuild reports that time decoration can be safely
@@ -155,6 +151,14 @@ func (p *TimeRequestProcessor) getCurrentTime() string {
 
 // addTimeToSystemMessage adds time information to the system message.
 func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeContent string) bool {
+	return p.addTimeToSystemMessageWithCollector(req, timeContent, nil)
+}
+
+func (p *TimeRequestProcessor) addTimeToSystemMessageWithCollector(
+	req *model.Request,
+	timeContent string,
+	collector *contextusage.Collector,
+) bool {
 	// Find existing system message or create new one.
 	systemMsgIndex := findLastSystemMessageIndex(req.Messages)
 
@@ -162,11 +166,22 @@ func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeCo
 		// There's already a system message, check if it contains time info.
 		if !containsTimeInfo(req.Messages[systemMsgIndex].Content, timeContent) {
 			// Append time info to existing system message.
+			prevLen := len(req.Messages[systemMsgIndex].Content)
 			if req.Messages[systemMsgIndex].Content == "" {
 				req.Messages[systemMsgIndex].Content = timeContent
 			} else {
 				req.Messages[systemMsgIndex].Content += "\n\n" +
 					timeContent
+			}
+			if collector != nil {
+				collector.RecordAppendMessageContentAt(
+					systemMsgIndex,
+					req.Messages[systemMsgIndex],
+					prevLen,
+					model.ContextCategorySystemPrompt,
+					"time",
+					"",
+				)
 			}
 			return true
 		}
@@ -175,6 +190,9 @@ func (p *TimeRequestProcessor) addTimeToSystemMessage(req *model.Request, timeCo
 		// No existing system message, create new one.
 		timeMsg := model.NewSystemMessage(timeContent)
 		req.Messages = append([]model.Message{timeMsg}, req.Messages...)
+		if collector != nil {
+			collector.RecordInsertMessagesAt(0, []model.Message{timeMsg}, model.ContextCategorySystemPrompt, "time", "")
+		}
 		return true
 	}
 }
