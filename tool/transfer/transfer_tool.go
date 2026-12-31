@@ -73,6 +73,9 @@ func (t *Tool) findAgentInfo(name string) *agent.Info {
 	return nil
 }
 
+// ToolKind groups agent transfers with other sub-agent tools.
+func (*Tool) ToolKind() tool.Kind { return tool.KindSubAgent }
+
 // Declaration implements the tool.Tool interface.
 func (t *Tool) Declaration() *tool.Declaration {
 	// Build detailed agent descriptions.

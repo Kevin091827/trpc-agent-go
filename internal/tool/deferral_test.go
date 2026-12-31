@@ -30,6 +30,8 @@ func (t deferralTestTool) Call(context.Context, []byte) (any, error) { return t.
 
 func (t deferralTestTool) ShouldDefer(context.Context) bool { return t.deferred }
 
+func (deferralTestTool) ToolKind() tool.Kind { return tool.KindMCP }
+
 func (t deferralTestTool) ToolMetadata() tool.ToolMetadata {
 	return tool.ToolMetadata{ConcurrencySafe: true}
 }
@@ -193,6 +195,7 @@ func TestNamedToolSetDeferralAndIdentity(t *testing.T) {
 
 	overlaid := ApplyDeclarations(members, []tool.Declaration{{Name: "crm_lookup", Description: "patched"}})
 	require.Equal(t, "patched", overlaid[0].Declaration().Description)
+	require.Equal(t, tool.KindMCP, tool.KindOf(overlaid[0]))
 	require.True(t, tool.ShouldDefer(ctx, overlaid[0]), "declaration overlays preserve the loading decision")
 	_, memberName, _, ok = ToolSetMember(overlaid[0])
 	require.True(t, ok)

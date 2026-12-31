@@ -384,6 +384,7 @@ func TestKnowledgeSearchTool(t *testing.T) {
 		// Verify WithToolName option
 		customName := "custom_search_tool"
 		ttool = NewKnowledgeSearchTool(kb, WithToolName(customName))
+		require.Equal(t, ctool.KindKnowledge, ctool.KindOf(ttool))
 		decl = ttool.Declaration()
 		require.Equal(t, customName, decl.Name)
 
@@ -623,6 +624,7 @@ func TestAgenticFilterSearchTool(t *testing.T) {
 		// Verify WithToolName option
 		customName := "custom_agentic_search"
 		searchTool := NewAgenticFilterSearchTool(kb, agenticFilterInfo, WithToolName(customName))
+		require.Equal(t, ctool.KindKnowledge, ctool.KindOf(searchTool))
 		decl := searchTool.Declaration()
 		require.Equal(t, customName, decl.Name)
 

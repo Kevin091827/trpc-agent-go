@@ -42,6 +42,9 @@ func TestNewMCPTool(t *testing.T) {
 			if mcpTool == nil {
 				t.Fatal("newMCPTool returned nil")
 			}
+			if got := tool.KindOf(mcpTool); got != tool.KindMCP {
+				t.Errorf("KindOf() without annotations = %q, want %q", got, tool.KindMCP)
+			}
 			if mcpTool.mcpToolRef.Name != tc.mcpToolData.Name {
 				t.Errorf("expected name %q, got %q", tc.mcpToolData.Name, mcpTool.mcpToolRef.Name)
 			}

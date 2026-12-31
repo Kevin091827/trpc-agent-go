@@ -202,6 +202,9 @@ func (t *declarationTool) Declaration() *tool.Declaration {
 	return &t.decl
 }
 
+// ToolKind preserves the tool's kind across declaration overrides.
+func (t *declarationTool) ToolKind() tool.Kind { return tool.KindOf(t.base) }
+
 // ShouldDefer preserves the loading decision while changing the declaration.
 func (t *declarationTool) ShouldDefer(ctx context.Context) bool {
 	return tool.ShouldDefer(ctx, t.base)
@@ -326,6 +329,9 @@ func (t *NamedTool) Declaration() *tool.Declaration {
 func (t *NamedTool) Original() tool.Tool {
 	return t.original
 }
+
+// ToolKind returns the original tool's kind regardless of its model-facing name.
+func (t *NamedTool) ToolKind() tool.Kind { return tool.KindOf(t.original) }
 
 // ToolMetadata delegates to the original tool.
 func (t *NamedTool) ToolMetadata() tool.ToolMetadata {

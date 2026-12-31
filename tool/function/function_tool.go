@@ -269,6 +269,9 @@ func (ft *FunctionTool[I, O]) IsConcurrencySafe() bool {
 	return ft.concurrencySafe
 }
 
+// ToolKind identifies this tool as a function regardless of its name.
+func (*FunctionTool[I, O]) ToolKind() tool.Kind { return tool.KindFunction }
+
 // Declaration returns the tool's declaration information.
 // It provides metadata about the tool including its name, description,
 // and JSON schema for the expected input arguments.
@@ -387,6 +390,9 @@ func (t *StreamableFunctionTool[I, O]) StreamableCall(ctx context.Context, jsonA
 	}
 	return t.fn(ctx, input)
 }
+
+// ToolKind groups streaming and ordinary functions together.
+func (*StreamableFunctionTool[I, O]) ToolKind() tool.Kind { return tool.KindFunction }
 
 // Declaration returns the tool's declaration information.
 // It provides metadata about the streamable tool including its name, description,

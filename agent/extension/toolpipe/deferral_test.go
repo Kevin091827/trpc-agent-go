@@ -72,6 +72,7 @@ func TestToolPipePreservesDeferredSkipSummarization(t *testing.T) {
 			require.NoError(t, err)
 			wrapped := req.Tools["lookup"]
 			require.NotSame(t, marked, wrapped, "ToolPipe must apply its declaration wrapper")
+			require.Equal(t, tool.KindFunction, tool.KindOf(wrapped))
 			require.Contains(t, wrapped.Declaration().InputSchema.Properties, "result_filter")
 			require.True(t, tool.ShouldDefer(context.Background(), wrapped))
 			skipper, ok := wrapped.(interface{ SkipSummarization() bool })

@@ -699,6 +699,7 @@ func TestSearchToolWithCatalog(t *testing.T) {
 		{Name: "billing", Description: "invoices", Tools: []tool.Tool{newTestTool("create_invoice", "x")}},
 	}))
 	wrapped := p.searchToolWithCatalog(nil)
+	assert.Equal(t, tool.KindFunction, tool.KindOf(wrapped))
 	desc := wrapped.Declaration().Description
 	assert.Contains(t, desc, "tool_search")
 	assert.Contains(t, desc, "<toolbox-catalog>")

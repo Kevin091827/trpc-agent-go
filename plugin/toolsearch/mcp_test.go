@@ -449,6 +449,7 @@ func TestRenamedTool_Original(t *testing.T) {
 	orig := newTestTool("echo", "echo input")
 	renamed := newRenamedTool(orig, "tools")
 	assert.Equal(t, orig, renamed.(*renamedTool).Original())
+	assert.Equal(t, tool.KindFunction, tool.KindOf(renamed))
 }
 
 func TestRenamedTool_SkipSummarization(t *testing.T) {

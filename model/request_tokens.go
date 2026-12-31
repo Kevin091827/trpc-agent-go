@@ -14,17 +14,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
 // RequestTokenEstimate breaks down the estimated input tokens of a [Request].
+// The value also retains per-kind counts for [ContextWindowUsage.ToolDeclarationBreakdown].
+// Only the two aggregate counts are serialized by encoding/json.
 type RequestTokenEstimate struct {
 	// MessageTokens includes tool calls and tool results in the history.
 	MessageTokens int
 	// ToolDeclarationTokens estimates the token cost of Request.Tools, including schemas.
 	ToolDeclarationTokens int
+
+	// Keep the estimate comparable and allocate rows only when requested.
+	toolTokens [len(declarationKinds)]int
+}
+
+// This is also the display order. Keep KindOther last as the fallback
+// for custom kinds that have no dedicated category.
+var declarationKinds = [...]tool.Kind{
+	tool.KindFunction, tool.KindMCP, tool.KindSkill, tool.KindSubAgent, tool.KindKnowledge, tool.KindOther,
 }
 
 // TotalTokens returns the combined estimate for messages and tool declarations.
@@ -39,6 +51,8 @@ func (e RequestTokenEstimate) TotalTokens() int {
 // It uses counter.CountTokensRange for messages and counts each tool
 // declaration as a JSON system message in tool key order. A nil counter
 // selects NewSimpleTokenCounter. Nil tools and nil declarations are skipped.
+// It records each declaration's kind for [ContextWindowUsage.ToolDeclarationBreakdown]
+// in the same pass, using the declaration visible to the model.
 //
 // The caller must keep the request stable during this call. The estimate
 // excludes provider-specific formatting, structured output settings and
@@ -62,19 +76,17 @@ func EstimateRequestTokens(ctx context.Context, counter TokenCounter, req *Reque
 		}
 		estimate.MessageTokens = tokens
 	}
-	tokens, err := estimateToolDeclarationTokens(ctx, counter, req.Tools)
-	if err != nil {
+	if err := estimate.countToolDeclarations(ctx, counter, req.Tools); err != nil {
 		return RequestTokenEstimate{}, err
 	}
-	estimate.ToolDeclarationTokens = tokens
 	return estimate, nil
 }
 
-func estimateToolDeclarationTokens(
+func (e *RequestTokenEstimate) countToolDeclarations(
 	ctx context.Context,
 	counter TokenCounter,
 	tools map[string]tool.Tool,
-) (int, error) {
+) error {
 	// Sort keys before resolving potentially dynamic declarations.
 	names := make([]string, 0, len(tools))
 	for name := range tools {
@@ -82,10 +94,9 @@ func estimateToolDeclarationTokens(
 	}
 	sort.Strings(names)
 
-	var total int
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return err
 		}
 		t := tools[name]
 		if v := reflect.ValueOf(t); !v.IsValid() || (v.Kind() == reflect.Pointer && v.IsNil()) {
@@ -97,13 +108,18 @@ func estimateToolDeclarationTokens(
 		}
 		raw, err := json.Marshal(decl)
 		if err != nil {
-			return 0, fmt.Errorf("marshal tool %q: %w", name, err)
+			return fmt.Errorf("marshal tool %q: %w", name, err)
 		}
 		tokens, err := counter.CountTokens(ctx, NewSystemMessage(string(raw)))
 		if err != nil {
-			return 0, fmt.Errorf("count tokens for tool %q: %w", name, err)
+			return fmt.Errorf("count tokens for tool %q: %w", name, err)
 		}
-		total += tokens
+		e.ToolDeclarationTokens += tokens
+		i := slices.Index(declarationKinds[:], tool.KindOf(t))
+		if i < 0 {
+			i = len(declarationKinds) - 1
+		}
+		e.toolTokens[i] += tokens
 	}
-	return total, nil
+	return nil
 }

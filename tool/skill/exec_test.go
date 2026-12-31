@@ -702,6 +702,17 @@ func (s *logOnlyProgramSession) Kill(grace time.Duration) error {
 
 func (s *logOnlyProgramSession) Close() error { return nil }
 
+func TestSkillToolKinds(t *testing.T) {
+	run := NewRunTool(nil, nil)
+	exec := NewExecTool(run)
+	for _, candidate := range []tool.Tool{
+		NewLoadTool(nil), NewListDocsTool(nil), NewSelectDocsTool(nil), run,
+		exec, NewWriteStdinTool(exec), NewPollSessionTool(exec), NewKillSessionTool(exec),
+	} {
+		require.Equal(t, tool.KindSkill, tool.KindOf(candidate), "%T", candidate)
+	}
+}
+
 func TestExecTool_DeclarationsAndHelpers(t *testing.T) {
 	runTool := NewRunTool(nil, nil)
 	execTool := NewExecTool(runTool)

@@ -82,6 +82,9 @@ func newMCPTool(mcpToolData mcp.Tool, sessionManager *mcpSessionManager) *mcpToo
 	return mcpTool
 }
 
+// ToolKind identifies MCP tools even when the server omits annotations.
+func (*mcpTool) ToolKind() tool.Kind { return tool.KindMCP }
+
 // ToolMetadata converts explicit MCP tool annotations into framework metadata.
 func (t *mcpTool) ToolMetadata() tool.ToolMetadata {
 	if t == nil || t.mcpToolRef == nil || t.mcpToolRef.Annotations == nil {

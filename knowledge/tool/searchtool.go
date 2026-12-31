@@ -118,6 +118,9 @@ type autoMemoryPollutingTool struct {
 	tool.CallableTool
 }
 
+// ToolKind identifies knowledge search tools independently of their configured names.
+func (*autoMemoryPollutingTool) ToolKind() tool.Kind { return tool.KindKnowledge }
+
 func (t *autoMemoryPollutingTool) PollutesAutoMemory() bool {
 	return true
 }

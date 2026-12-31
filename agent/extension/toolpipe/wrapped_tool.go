@@ -108,6 +108,9 @@ func (t *declaredCallableTool) Original() tool.Tool {
 	return t.inner
 }
 
+// ToolKind preserves the wrapped tool's kind when augmenting its schema.
+func (t *declaredCallableTool) ToolKind() tool.Kind { return tool.KindOf(t.inner) }
+
 // ShouldDefer preserves the immediate tool's loading policy, including an
 // explicit agent override of the underlying tool's preference.
 func (t *declaredCallableTool) ShouldDefer(ctx context.Context) bool {

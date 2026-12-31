@@ -347,6 +347,9 @@ func (t *renamedTool) Declaration() *tool.Declaration {
 // Original returns the wrapped tool so framework unwrapping can reach it.
 func (t *renamedTool) Original() tool.Tool { return t.original }
 
+// ToolKind preserves the original tool's kind regardless of its MCP prefix.
+func (t *renamedTool) ToolKind() tool.Kind { return tool.KindOf(t.original) }
+
 // Call delegates to the original tool. If the original tool is only a
 // StreamableTool (not a CallableTool), the stream is drained and its chunks
 // are aggregated so the caller — typically the dispatch-mode call_tool, which
