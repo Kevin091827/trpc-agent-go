@@ -14,6 +14,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	astructure "trpc.group/trpc-go/trpc-agent-go/agent/structure"
 	"trpc.group/trpc-go/trpc-agent-go/codeexecutor"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/llmflow"
 	toolsessionrecall "trpc.group/trpc-go/trpc-agent-go/internal/session/tool/recall"
 	"trpc.group/trpc-go/trpc-agent-go/internal/skillprofile"
@@ -241,15 +242,13 @@ func (a *LLMAgent) InvocationToolSurface(
 	if options.EnableAwaitUserReplyTool {
 		allTools = append(allTools, toolawaitreply.New())
 	}
-	if len(subAgents) == 0 {
-		allTools = appendExtensionTools(allTools, &options)
-		return allTools, userToolNames
+	if len(subAgents) > 0 {
+		agentInfos := make([]agent.Info, len(subAgents))
+		for i, subAgent := range subAgents {
+			agentInfos[i] = subAgent.Info()
+		}
+		allTools = append(allTools, transfer.New(agentInfos))
 	}
-	agentInfos := make([]agent.Info, len(subAgents))
-	for i, subAgent := range subAgents {
-		agentInfos[i] = subAgent.Info()
-	}
-	allTools = append(allTools, transfer.New(agentInfos))
 	// Extension-contributed tools (WithExtensions →
 	// extension.Registry.Tools) sit at the same logical layer as
 	// other framework-managed auto-injected tools: not folded into
@@ -259,7 +258,11 @@ func (a *LLMAgent) InvocationToolSurface(
 	// skills, session recall, await_user_reply and transfer) so
 	// earlier-wins dedup also protects later framework declarations
 	// from extension name collisions.
-	allTools = appendExtensionTools(allTools, &options)
+	collectOrigins := inv != nil && inv.ContextUsageCollector() != nil
+	allTools, selectedOrigins := appendExtensionToolsWithOrigins(allTools, &options, collectOrigins)
+	if collectOrigins {
+		contextusage.SetSelectedExtensionToolMetadata(inv, selectedOrigins)
+	}
 	return allTools, userToolNames
 }
 

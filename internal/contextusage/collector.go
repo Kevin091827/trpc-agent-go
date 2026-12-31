@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/fnv"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -27,12 +28,15 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
+const stateKeySelectedExtensionToolMeta = "internal:contextusage:selected_extension_tool_meta"
+
 type entryKind int
 
 const (
 	entryKindText entryKind = iota
 	entryKindMessages
 	entryKindToolResultInjection
+	entryKindToolResultReplacement
 )
 
 type rawEntry struct {
@@ -45,48 +49,63 @@ type rawEntry struct {
 	messages []model.Message
 }
 
-// textSpan 表示某条宿主消息中的一段归属明确的文本或完整消息贡献。
-type textSpan struct {
+// provenanceTag 标识某段文本、内容块或工具调用的归属来源。
+type provenanceTag struct {
 	category model.ContextCategory
 	source   string
 	detail   string
-	role     model.Role
-	text     string
-	msg      *model.Message
 }
 
-// msgSlot 与 req.Messages 中的单条消息一一对应，保存该宿主消息的快照及其所有来源分段。
+// textSpanInterval 表示字符串字段内一段按字节顺序排列的归属区间 [start, end)。
+// 约定：切片按 start 严格递增、互不重叠，且覆盖整个非空字符串。
+type textSpanInterval struct {
+	tag   provenanceTag
+	start int
+	end   int
+}
+
+// partAttribution 记录单条 ContentPart 的来源归属（文本块细化到字节区间）。
+type partAttribution struct {
+	tag   provenanceTag
+	spans []textSpanInterval
+}
+
+// toolCallAttribution 记录单条 ToolCall 的来源归属（参数支持按字节区间细分）。
+type toolCallAttribution struct {
+	metaTag  provenanceTag
+	argSpans []textSpanInterval
+}
+
+// msgSlot 与 req.Messages 中的单条消息严格 1 对 1 对应，保存完整消息快照及四个可计数字段的来源归属：
+// Content、ReasoningContent、ContentParts 与 ToolCalls。
 type msgSlot struct {
-	snap  msgSnapshot
-	spans []textSpan
-}
-
-type dynamicToolBinding struct {
-	tool tool.Tool
-	meta tool.ToolMetadata
-}
-
-type extensionToolMetadataResolver interface {
-	ResolveExtensionToolMetadata(target tool.Tool) (tool.ToolMetadata, bool)
+	msg            model.Message
+	msgHash        uint64
+	defaultTag     provenanceTag
+	contentSpans   []textSpanInterval
+	reasoningSpans []textSpanInterval
+	partAttrs      []partAttribution
+	toolCallAttrs  []toolCallAttribution
 }
 
 // Collector 用于在单次 LLM 调用步骤内收集各阶段的上下文增量贡献并生成最终统计快照。
 type Collector struct {
-	mu               sync.Mutex
-	cfg              agent.ContextUsageConfig
-	inv              *agent.Invocation
-	callIndex        int
-	entries          []rawEntry
-	slotsBound       bool
-	slots            []msgSlot
-	beforeSlots      []msgSlot
-	dynamicToolMeta  map[string]dynamicToolBinding
-	beforeSnap       *model.ContextWindowUsage
-	fingerprint      uint64
-	actualModel      model.Model
-	actualMessages   []model.Message
-	observedMessages []model.Message
-	finalized        bool
+	mu                 sync.Mutex
+	cfg                agent.ContextUsageConfig
+	inv                *agent.Invocation
+	callIndex          int
+	entries            []rawEntry
+	slotsBound         bool
+	slots              []msgSlot
+	beforeSlots        []msgSlot
+	dynamicToolMeta    map[string]tool.ToolMetadata
+	clearedToolOrigins map[string]bool
+	beforeSnap         *model.ContextWindowUsage
+	fingerprint        uint64
+	actualModel        model.Model
+	actualMessages     []model.Message
+	observedMessages   []model.Message
+	finalized          bool
 }
 
 // Attach 创建新的 Collector 并以无锁原子指针挂载到 Invocation 上，仅在启用追踪时生效。
@@ -124,6 +143,27 @@ func Detach(inv *agent.Invocation) {
 	inv.SetContextUsageCollector(nil)
 }
 
+// SetSelectedExtensionToolMetadata 在去重选定扩展工具时把最终胜出的扩展工具来源绑定到 Invocation 上，
+// 避免在统计阶段通过反射递归比较工具内部状态。
+func SetSelectedExtensionToolMetadata(inv *agent.Invocation, origins map[string]tool.ToolMetadata) {
+	if inv == nil {
+		return
+	}
+	inv.SetState(stateKeySelectedExtensionToolMeta, origins)
+}
+
+// SelectedExtensionToolMetadata 读取当前 Invocation 上在去重阶段绑定的扩展工具来源表。
+func SelectedExtensionToolMetadata(inv *agent.Invocation) map[string]tool.ToolMetadata {
+	if inv == nil {
+		return nil
+	}
+	origins, ok := agent.GetStateValue[map[string]tool.ToolMetadata](inv, stateKeySelectedExtensionToolMeta)
+	if !ok {
+		return nil
+	}
+	return origins
+}
+
 // Config 返回当前 Collector 生效的 ContextUsageConfig。
 func (c *Collector) Config() agent.ContextUsageConfig {
 	if c == nil {
@@ -133,14 +173,14 @@ func (c *Collector) Config() agent.ContextUsageConfig {
 }
 
 // SetActualCall 记录实际成功响应的候选模型及其不可变消息快照（用于 failover / hedge 等包装模型）。
-// 采用首次写入优先（first-write-wins），并在上报当下深拷贝消息切片防止后续 defer 改写。
+// 采用首次写入优先（first-write-wins），并在上报当下深拷贝消息切片防止后续改写。
 func (c *Collector) SetActualCall(m model.Model, req *model.Request) {
 	if c == nil || m == nil {
 		return
 	}
 	var copied []model.Message
 	if req != nil {
-		copied = cloneMessagesShallow(req.Messages)
+		copied = model.CloneMessagesSnapshot(req.Messages)
 	}
 	c.mu.Lock()
 	if c.actualModel == nil {
@@ -150,43 +190,16 @@ func (c *Collector) SetActualCall(m model.Model, req *model.Request) {
 	c.mu.Unlock()
 }
 
-// CaptureObservedMessages 在收到候选响应当下保存不可变消息快照，
+// CaptureObservedMessages 在收到首个有效模型响应分片当下保存不可变消息快照，
 // 避免自定义 IterModel 在流结束后通过 defer 恢复 req.Messages 导致裁剪检测失效。
 func (c *Collector) CaptureObservedMessages(messages []model.Message) {
-	if c == nil || len(messages) == 0 {
+	if c == nil || messages == nil {
 		return
 	}
-	copied := cloneMessagesShallow(messages)
+	copied := model.CloneMessagesSnapshot(messages)
 	c.mu.Lock()
 	c.observedMessages = copied
 	c.mu.Unlock()
-}
-
-func cloneMessagesShallow(src []model.Message) []model.Message {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make([]model.Message, len(src))
-	for i := range src {
-		dst[i] = src[i]
-		if len(src[i].ContentParts) > 0 {
-			parts := make([]model.ContentPart, len(src[i].ContentParts))
-			for j := range src[i].ContentParts {
-				parts[j] = src[i].ContentParts[j]
-				if src[i].ContentParts[j].Text != nil {
-					t := *src[i].ContentParts[j].Text
-					parts[j].Text = &t
-				}
-			}
-			dst[i].ContentParts = parts
-		}
-		if len(src[i].ToolCalls) > 0 {
-			tcs := make([]model.ToolCall, len(src[i].ToolCalls))
-			copy(tcs, src[i].ToolCalls)
-			dst[i].ToolCalls = tcs
-		}
-	}
-	return dst
 }
 
 // Checkpoint 返回当前已记录的分段数量，配合 Restore 用于同步上下文压缩重建时回滚。
@@ -216,7 +229,7 @@ func (c *Collector) Restore(cp int) {
 	c.slots = nil
 }
 
-// RecordText 记录一段注入到提示词中的文本内容（通常合并写入 RoleSystem 消息）。
+// RecordText 记录一段注入到提示词中的文本内容（通常合并写入 RoleSystem 或用户摘要消息）。
 func (c *Collector) RecordText(cat model.ContextCategory, source, detail, text string) {
 	if c == nil || text == "" {
 		return
@@ -237,8 +250,7 @@ func (c *Collector) RecordMessages(cat model.ContextCategory, source, detail str
 	if c == nil || len(msgs) == 0 {
 		return
 	}
-	copied := make([]model.Message, len(msgs))
-	copy(copied, msgs)
+	copied := model.CloneMessagesSnapshot(msgs)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = append(c.entries, rawEntry{
@@ -250,7 +262,7 @@ func (c *Collector) RecordMessages(cat model.ContextCategory, source, detail str
 	})
 }
 
-// RecordToolResultInjection 记录注入到既有工具返回消息中的增量文本（例如 SkillsLoadedContentInToolResults 模式）。
+// RecordToolResultInjection 记录追加到既有工具返回消息中的增量文本（例如 SkillsLoadedContentInToolResults 追加模式）。
 func (c *Collector) RecordToolResultInjection(
 	cat model.ContextCategory,
 	source string,
@@ -273,241 +285,402 @@ func (c *Collector) RecordToolResultInjection(
 	})
 }
 
-type msgSnapshot struct {
-	role      model.Role
-	content   string
-	partsText string
-	toolID    string
-}
-
-func snapshotOfMessage(m model.Message) msgSnapshot {
-	return msgSnapshot{
-		role:      m.Role,
-		content:   m.Content,
-		partsText: joinContentPartsText(m.ContentParts),
-		toolID:    m.ToolID,
+// RecordToolResultReplacement 记录整体替换既有工具返回短结果（如 "loaded: <name>"）的完整正文。
+func (c *Collector) RecordToolResultReplacement(
+	cat model.ContextCategory,
+	source string,
+	detail string,
+	toolID string,
+	fullText string,
+) {
+	if c == nil || fullText == "" {
+		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = append(c.entries, rawEntry{
+		kind:     entryKindToolResultReplacement,
+		category: cat,
+		source:   source,
+		detail:   detail,
+		toolID:   toolID,
+		text:     fullText,
+	})
 }
 
-// RequestSnapshot 记录 BeforeModel 插件或回调执行前的轻量请求快照，用于精确计算增删改差量。
+// RequestSnapshot 记录 BeforeModel 插件或回调执行前的不可变请求快照，用于精确计算增删改差量。
 type RequestSnapshot struct {
-	msgs    []msgSnapshot
 	rawMsgs []model.Message
+	hashes  []uint64
 	tools   map[string]tool.Tool
 }
 
-func joinContentPartsText(parts []model.ContentPart) string {
-	if len(parts) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for i := range parts {
-		if parts[i].Text != nil {
-			b.WriteString(*parts[i].Text)
-		}
-	}
-	return b.String()
-}
-
-// SnapshotRequest 在插件或 BeforeModel 回调执行前采集轻量请求快照（含 ContentParts 文本与工具实例）。
+// SnapshotRequest 在插件或 BeforeModel 回调执行前采集不可变请求快照（含全量可计数字段与工具引用）。
 func SnapshotRequest(req *model.Request) RequestSnapshot {
 	if req == nil {
 		return RequestSnapshot{}
 	}
-	snap := RequestSnapshot{
-		msgs:    make([]msgSnapshot, len(req.Messages)),
-		rawMsgs: cloneMessagesShallow(req.Messages),
+	raw := model.CloneMessagesSnapshot(req.Messages)
+	hashes := make([]uint64, len(raw))
+	for i := range raw {
+		hashes[i] = computeMessageHash(&raw[i])
 	}
-	for i := range req.Messages {
-		snap.msgs[i] = snapshotOfMessage(req.Messages[i])
-	}
+	var tools map[string]tool.Tool
 	if len(req.Tools) > 0 {
-		snap.tools = make(map[string]tool.Tool, len(req.Tools))
+		tools = make(map[string]tool.Tool, len(req.Tools))
 		for name, t := range req.Tools {
-			snap.tools[name] = t
+			tools[name] = t
 		}
 	}
-	return snap
+	return RequestSnapshot{
+		rawMsgs: raw,
+		hashes:  hashes,
+		tools:   tools,
+	}
 }
 
-func msgMatchesSnapshot(m model.Message, s msgSnapshot) bool {
-	return m.Role == s.role &&
-		m.Content == s.content &&
-		m.ToolID == s.toolID &&
-		joinContentPartsText(m.ContentParts) == s.partsText
-}
-
-// sameToolInstance 安全比较两个工具实例是否相同，使用 reflect.Value.Comparable() 防止动态 map/slice 触发 panic。
+// sameToolInstance 以浅层值标识比较两个工具实例是否相同：
+// 绝不调用 reflect.DeepEqual，绝不解引用指针、遍历 map/slice 元素或读取业务私有共享状态，
+// 避免与并发执行的工具逻辑（如 *atomic.Int64 计数器）产生数据竞争，同时正确处理非空 func 字段与独立 map。
 func sameToolInstance(a, b tool.Tool) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
-	if !va.IsValid() || !vb.IsValid() || va.Type() != vb.Type() {
-		return false
-	}
-	if va.Kind() == reflect.Pointer {
-		return va.Pointer() == vb.Pointer()
-	}
-	if va.Comparable() && vb.Comparable() {
-		return va.Equal(vb)
-	}
-	return reflect.DeepEqual(a, b)
+	return sameShallowValue(reflect.ValueOf(a), reflect.ValueOf(b))
 }
 
-// bindPreprocessSlotsLocked 将 preprocess 阶段记录的 entries 绑定到具体的每条消息槽位（1 对 1 映射）。
+func sameShallowValue(va, vb reflect.Value) bool {
+	if !va.IsValid() || !vb.IsValid() {
+		return va.IsValid() == vb.IsValid()
+	}
+	if va.Type() != vb.Type() {
+		return false
+	}
+	switch va.Kind() {
+	case reflect.Bool:
+		return va.Bool() == vb.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return va.Int() == vb.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return va.Uint() == vb.Uint()
+	case reflect.Float32, reflect.Float64:
+		return math.Float64bits(va.Float()) == math.Float64bits(vb.Float())
+	case reflect.Complex64, reflect.Complex128:
+		ca, cb := va.Complex(), vb.Complex()
+		return math.Float64bits(real(ca)) == math.Float64bits(real(cb)) &&
+			math.Float64bits(imag(ca)) == math.Float64bits(imag(cb))
+	case reflect.String:
+		return va.String() == vb.String()
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Chan:
+		return va.Pointer() == vb.Pointer()
+	case reflect.Map, reflect.Func:
+		return va.IsNil() == vb.IsNil() && va.Pointer() == vb.Pointer()
+	case reflect.Slice:
+		return va.IsNil() == vb.IsNil() &&
+			va.Len() == vb.Len() &&
+			va.Cap() == vb.Cap() &&
+			va.Pointer() == vb.Pointer()
+	case reflect.Interface:
+		if va.IsNil() || vb.IsNil() {
+			return va.IsNil() == vb.IsNil()
+		}
+		return sameShallowValue(va.Elem(), vb.Elem())
+	case reflect.Array:
+		for i := 0; i < va.Len(); i++ {
+			if !sameShallowValue(va.Index(i), vb.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := 0; i < va.NumField(); i++ {
+			if !sameShallowValue(va.Field(i), vb.Field(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func defaultTagForRole(role model.Role) provenanceTag {
+	if role == model.RoleSystem {
+		return provenanceTag{
+			category: model.ContextCategorySystemPrompt,
+			source:   "system_message",
+		}
+	}
+	return provenanceTag{
+		category: model.ContextCategoryConversation,
+		source:   "history",
+	}
+}
+
+func newSlotFromMessage(m model.Message, tag provenanceTag) msgSlot {
+	mc := cloneSingleMessage(m)
+	if tag.category == "" {
+		tag = defaultTagForRole(mc.Role)
+	}
+	slot := msgSlot{
+		msg:        mc,
+		msgHash:    computeMessageHash(&mc),
+		defaultTag: tag,
+	}
+	if len(mc.Content) > 0 {
+		slot.contentSpans = []textSpanInterval{{tag: tag, start: 0, end: len(mc.Content)}}
+	}
+	if len(mc.ReasoningContent) > 0 {
+		slot.reasoningSpans = []textSpanInterval{{tag: tag, start: 0, end: len(mc.ReasoningContent)}}
+	}
+	if len(mc.ContentParts) > 0 {
+		slot.partAttrs = make([]partAttribution, len(mc.ContentParts))
+		for i := range mc.ContentParts {
+			attr := partAttribution{tag: tag}
+			if mc.ContentParts[i].Text != nil && len(*mc.ContentParts[i].Text) > 0 {
+				attr.spans = []textSpanInterval{{tag: tag, start: 0, end: len(*mc.ContentParts[i].Text)}}
+			}
+			slot.partAttrs[i] = attr
+		}
+	}
+	if len(mc.ToolCalls) > 0 {
+		slot.toolCallAttrs = make([]toolCallAttribution, len(mc.ToolCalls))
+		for i := range mc.ToolCalls {
+			attr := toolCallAttribution{metaTag: tag}
+			if len(mc.ToolCalls[i].Function.Arguments) > 0 {
+				attr.argSpans = []textSpanInterval{{tag: tag, start: 0, end: len(mc.ToolCalls[i].Function.Arguments)}}
+			}
+			slot.toolCallAttrs[i] = attr
+		}
+	}
+	return slot
+}
+
+func cloneSingleMessage(m model.Message) model.Message {
+	res := model.CloneMessagesSnapshot([]model.Message{m})
+	if len(res) == 0 {
+		return model.Message{}
+	}
+	return res[0]
+}
+
+// bindPreprocessSlotsLocked 将 preprocess 阶段记录的 entries 精确绑定到每条消息槽位的各字段字节区间。
 func (c *Collector) bindPreprocessSlotsLocked(messages []model.Message) {
 	if c.slotsBound {
 		return
 	}
-	slots := make([]msgSlot, len(messages))
-	for i, m := range messages {
-		slots[i] = msgSlot{snap: snapshotOfMessage(m)}
+	clonedMsgs := model.CloneMessagesSnapshot(messages)
+	slots := make([]msgSlot, len(clonedMsgs))
+	for i := range clonedMsgs {
+		slots[i] = msgSlot{
+			msg:     clonedMsgs[i],
+			msgHash: computeMessageHash(&clonedMsgs[i]),
+		}
 	}
 
 	if len(c.entries) == 0 {
-		// 兜底：未经标准 Processor 埋点时，按角色归入各消息槽位。
-		for i, m := range messages {
-			cat := model.ContextCategoryConversation
-			src := "history"
-			if m.Role == model.RoleSystem {
-				cat = model.ContextCategorySystemPrompt
-				src = "system_message"
-			}
-			mc := m
-			slots[i].spans = append(slots[i].spans, textSpan{
-				category: cat,
-				source:   src,
-				role:     m.Role,
-				msg:      &mc,
-			})
+		for i := range clonedMsgs {
+			slots[i] = newSlotFromMessage(clonedMsgs[i], defaultTagForRole(clonedMsgs[i].Role))
 		}
 		c.slots = slots
 		c.slotsBound = true
 		return
 	}
 
-	// 按顺序将各类 preprocess entry 精确挂载到宿主槽位。
+	// 收集被完整替换的 ToolID（例如 SkillsToolResultRequestProcessor 替换 "loaded: <name>" 短结果）。
+	replacedToolIDs := make(map[string]bool)
+	for _, e := range c.entries {
+		if e.kind == entryKindToolResultReplacement && e.toolID != "" {
+			replacedToolIDs[e.toolID] = true
+		}
+	}
+
+	// Pass 1：绑定完整消息条目（history、injected_context、few_shot、session_recall 等）。
 	usedMsgSlot := make([]bool, len(slots))
 	for _, e := range c.entries {
-		switch e.kind {
-		case entryKindText:
-			isUserSummary := e.category == model.ContextCategoryConversation &&
-				e.source == "session_summary" && e.detail == "user"
-			span := textSpan{
-				category: e.category,
-				source:   e.source,
-				detail:   e.detail,
-				role:     model.RoleSystem,
-				text:     e.text,
+		if e.kind != entryKindMessages {
+			continue
+		}
+		tag := provenanceTag{category: e.category, source: e.source, detail: e.detail}
+		for _, m := range e.messages {
+			idx := findHostSlotForMessage(slots, usedMsgSlot, &m, replacedToolIDs)
+			if idx < 0 {
+				continue
 			}
-			if isUserSummary {
-				span.role = model.RoleUser
+			usedMsgSlot[idx] = true
+			slot := &slots[idx]
+			slot.defaultTag = tag
+			if len(slot.msg.ReasoningContent) > 0 {
+				slot.reasoningSpans = []textSpanInterval{{tag: tag, start: 0, end: len(slot.msg.ReasoningContent)}}
 			}
-			bound := false
-			for i := range slots {
-				if isUserSummary {
-					if slots[i].snap.role == model.RoleUser && containsText(slots[i].snap.content, e.text) {
-						slots[i].spans = append(slots[i].spans, span)
-						bound = true
-						break
+			if len(slot.msg.ContentParts) > 0 {
+				slot.partAttrs = make([]partAttribution, len(slot.msg.ContentParts))
+				for j := range slot.msg.ContentParts {
+					attr := partAttribution{tag: tag}
+					if slot.msg.ContentParts[j].Text != nil && len(*slot.msg.ContentParts[j].Text) > 0 {
+						attr.spans = []textSpanInterval{{tag: tag, start: 0, end: len(*slot.msg.ContentParts[j].Text)}}
 					}
-				} else {
-					if slots[i].snap.role == model.RoleSystem && containsText(slots[i].snap.content, e.text) {
-						slots[i].spans = append(slots[i].spans, span)
-						bound = true
-						break
+					slot.partAttrs[j] = attr
+				}
+			}
+			if len(slot.msg.ToolCalls) > 0 {
+				slot.toolCallAttrs = make([]toolCallAttribution, len(slot.msg.ToolCalls))
+				for j := range slot.msg.ToolCalls {
+					attr := toolCallAttribution{metaTag: tag}
+					if len(slot.msg.ToolCalls[j].Function.Arguments) > 0 {
+						attr.argSpans = []textSpanInterval{{tag: tag, start: 0, end: len(slot.msg.ToolCalls[j].Function.Arguments)}}
 					}
+					slot.toolCallAttrs[j] = attr
 				}
 			}
-			if !bound && len(slots) > 0 {
-				// 兜底挂载到首个匹配角色的槽位（或槽位 0）。
-				for i := range slots {
-					if slots[i].snap.role == span.role {
-						slots[i].spans = append(slots[i].spans, span)
-						bound = true
-						break
-					}
-				}
-				if !bound {
-					slots[0].spans = append(slots[0].spans, span)
-				}
+			// 若该 Tool 消息将被 ToolResultReplacement 整体替换，不保留旧短结果占位区间。
+			if m.Role == model.RoleTool && m.ToolID != "" && replacedToolIDs[m.ToolID] {
+				continue
 			}
-
-		case entryKindToolResultInjection:
-			span := textSpan{
-				category: e.category,
-				source:   e.source,
-				detail:   e.detail,
-				role:     model.RoleTool,
-				text:     e.text,
+			if len(m.Content) == 0 || len(slot.msg.Content) == 0 {
+				continue
 			}
-			bound := false
-			if e.toolID != "" {
-				for i := range slots {
-					if slots[i].snap.role == model.RoleTool && slots[i].snap.toolID == e.toolID {
-						slots[i].spans = append(slots[i].spans, span)
-						bound = true
-						break
-					}
-				}
-			}
-			if !bound {
-				for i := range slots {
-					if slots[i].snap.role == model.RoleTool && containsText(slots[i].snap.content, e.text) {
-						slots[i].spans = append(slots[i].spans, span)
-						bound = true
-						break
-					}
-				}
-			}
-
-		case entryKindMessages:
-			for _, m := range e.messages {
-				mc := m
-				span := textSpan{
-					category: e.category,
-					source:   e.source,
-					detail:   e.detail,
-					role:     m.Role,
-					msg:      &mc,
-				}
-				// 优先精确匹配未被占用的同角色同内容槽位；其次匹配被摘要/Skill 拼接后的宿主槽位。
-				idx := findHostSlotForMessage(slots, usedMsgSlot, m)
-				if idx >= 0 {
-					usedMsgSlot[idx] = true
-					slots[idx].spans = append(slots[idx].spans, span)
-				}
+			if slot.msg.Content == m.Content {
+				slot.contentSpans = []textSpanInterval{{tag: tag, start: 0, end: len(slot.msg.Content)}}
+			} else if m.Role == model.RoleUser && strings.HasSuffix(slot.msg.Content, m.Content) {
+				// 用户模式摘要前插时，原始用户正文位于末尾。
+				start := len(slot.msg.Content) - len(m.Content)
+				slot.contentSpans = insertSpanSorted(slot.contentSpans, textSpanInterval{
+					tag: tag, start: start, end: len(slot.msg.Content),
+				})
+			} else if start, end, ok := findUnoccupiedSubstring(slot.msg.Content, slot.contentSpans, m.Content); ok {
+				slot.contentSpans = insertSpanSorted(slot.contentSpans, textSpanInterval{
+					tag: tag, start: start, end: end,
+				})
 			}
 		}
+	}
+
+	// Pass 2：绑定 ToolResultReplacement（整段替换）与 ToolResultInjection（末尾追加）。
+	for _, e := range c.entries {
+		if e.kind != entryKindToolResultReplacement && e.kind != entryKindToolResultInjection {
+			continue
+		}
+		tag := provenanceTag{category: e.category, source: e.source, detail: e.detail}
+		idx := findToolSlotForEntry(slots, e.toolID, e.text)
+		if idx < 0 {
+			continue
+		}
+		slot := &slots[idx]
+		if e.kind == entryKindToolResultReplacement {
+			slot.defaultTag = tag
+			if len(slot.msg.Content) > 0 {
+				slot.contentSpans = []textSpanInterval{{tag: tag, start: 0, end: len(slot.msg.Content)}}
+			}
+			continue
+		}
+		// 追加模式：优先匹配末尾或未占用区间。
+		if strings.HasSuffix(slot.msg.Content, e.text) {
+			start := len(slot.msg.Content) - len(e.text)
+			if !rangeOverlapsSpans(slot.contentSpans, start, len(slot.msg.Content)) {
+				slot.contentSpans = insertSpanSorted(slot.contentSpans, textSpanInterval{
+					tag: tag, start: start, end: len(slot.msg.Content),
+				})
+				continue
+			}
+		}
+		if start, end, ok := findUnoccupiedSubstring(slot.msg.Content, slot.contentSpans, e.text); ok {
+			slot.contentSpans = insertSpanSorted(slot.contentSpans, textSpanInterval{
+				tag: tag, start: start, end: end,
+			})
+		}
+	}
+
+	// Pass 3：绑定所有文本注入条目（Instruction、Identity、GlobalInstruction、Skills、Time、SessionSummary 等）。
+	for _, e := range c.entries {
+		if e.kind != entryKindText {
+			continue
+		}
+		tag := provenanceTag{category: e.category, source: e.source, detail: e.detail}
+		targetRole := model.RoleSystem
+		if e.category == model.ContextCategoryConversation &&
+			e.source == "session_summary" && e.detail == "user" {
+			targetRole = model.RoleUser
+		}
+		for i := range slots {
+			if slots[i].msg.Role != targetRole || len(slots[i].msg.Content) == 0 {
+				continue
+			}
+			if start, end, ok := findUnoccupiedSubstring(slots[i].msg.Content, slots[i].contentSpans, e.text); ok {
+				slots[i].contentSpans = insertSpanSorted(slots[i].contentSpans, textSpanInterval{
+					tag: tag, start: start, end: end,
+				})
+				break
+			}
+		}
+	}
+
+	// Pass 4：补齐所有槽位的未覆盖间隙与默认归属，保证四类可计数字段 100% 无缝覆盖。
+	for i := range slots {
+		finalizeSlotCoverage(&slots[i])
 	}
 
 	c.slots = slots
 	c.slotsBound = true
 }
 
-func findHostSlotForMessage(slots []msgSlot, used []bool, m model.Message) int {
-	mParts := joinContentPartsText(m.ContentParts)
-	// 第一轮：精确匹配（角色、ToolID、Content、ContentParts 完全一致）。
+func findHostSlotForMessage(
+	slots []msgSlot,
+	used []bool,
+	m *model.Message,
+	replacedToolIDs map[string]bool,
+) int {
+	mHash := computeMessageHash(m)
+	// 第一轮：所有可计数字段完全一致的精确匹配。
 	for i := range slots {
 		if used[i] {
 			continue
 		}
-		if slots[i].snap.role == m.Role &&
-			slots[i].snap.toolID == m.ToolID &&
-			slots[i].snap.content == m.Content &&
-			slots[i].snap.partsText == mParts {
+		if slots[i].msgHash == mHash && messagesEqual(&slots[i].msg, m) {
 			return i
 		}
 	}
-	// 第二轮：宿主内容包含原消息内容（例如用户消息前拼接了 user 模式摘要，或 tool 消息后拼接了 Skill 正文）。
+	// 第二轮：被整体替换短结果的 Tool 消息，按 ToolID 精确绑定。
+	if m.Role == model.RoleTool && m.ToolID != "" && replacedToolIDs[m.ToolID] {
+		for i := range slots {
+			if used[i] {
+				continue
+			}
+			if slots[i].msg.Role == model.RoleTool && slots[i].msg.ToolID == m.ToolID {
+				return i
+			}
+		}
+	}
+	// 第三轮：同角色、同 ToolID、非 Content 字段一致，且宿主正文包含原消息正文（如用户摘要前插或 Skill 追加）。
 	for i := range slots {
 		if used[i] {
 			continue
 		}
-		if slots[i].snap.role == m.Role &&
-			slots[i].snap.toolID == m.ToolID &&
-			(m.Content == "" || strings.Contains(slots[i].snap.content, m.Content)) {
+		if slots[i].msg.Role != m.Role || slots[i].msg.ToolID != m.ToolID {
+			continue
+		}
+		if slots[i].msg.ReasoningContent != m.ReasoningContent ||
+			!contentPartsEqual(slots[i].msg.ContentParts, m.ContentParts) ||
+			!toolCallsEqual(slots[i].msg.ToolCalls, m.ToolCalls) {
+			continue
+		}
+		if m.Content == "" || containsText(slots[i].msg.Content, m.Content) {
+			return i
+		}
+	}
+	return -1
+}
+
+func findToolSlotForEntry(slots []msgSlot, toolID, text string) int {
+	if toolID != "" {
+		for i := range slots {
+			if slots[i].msg.Role == model.RoleTool && slots[i].msg.ToolID == toolID {
+				return i
+			}
+		}
+	}
+	for i := range slots {
+		if slots[i].msg.Role == model.RoleTool && containsText(slots[i].msg.Content, text) {
 			return i
 		}
 	}
@@ -525,7 +698,163 @@ func containsText(haystack, needle string) bool {
 	return trimmed != "" && strings.Contains(haystack, trimmed)
 }
 
-// RecordPluginDelta 根据前后快照对比，在 1 对 1 的 msgSlot 视图上精确更新每条宿主消息的增删改归因。
+// findUnoccupiedSubstring 在 haystack 中尚未被 occupied 覆盖的间隙里按顺序查找 needle（或去空白版本）。
+func findUnoccupiedSubstring(
+	haystack string,
+	occupied []textSpanInterval,
+	needle string,
+) (int, int, bool) {
+	if needle == "" || haystack == "" {
+		return 0, 0, false
+	}
+	tryFind := func(sub string) (int, int, bool) {
+		if sub == "" {
+			return 0, 0, false
+		}
+		pos := 0
+		for _, sp := range occupied {
+			if sp.start > pos {
+				if rel := strings.Index(haystack[pos:sp.start], sub); rel >= 0 {
+					return pos + rel, pos + rel + len(sub), true
+				}
+			}
+			if sp.end > pos {
+				pos = sp.end
+			}
+		}
+		if pos < len(haystack) {
+			if rel := strings.Index(haystack[pos:], sub); rel >= 0 {
+				return pos + rel, pos + rel + len(sub), true
+			}
+		}
+		return 0, 0, false
+	}
+	if s, e, ok := tryFind(needle); ok {
+		return s, e, true
+	}
+	trimmed := strings.TrimSpace(needle)
+	if trimmed != "" && trimmed != needle {
+		return tryFind(trimmed)
+	}
+	return 0, 0, false
+}
+
+func rangeOverlapsSpans(spans []textSpanInterval, start, end int) bool {
+	for _, sp := range spans {
+		if sp.start < end && start < sp.end {
+			return true
+		}
+	}
+	return false
+}
+
+func insertSpanSorted(spans []textSpanInterval, sp textSpanInterval) []textSpanInterval {
+	if sp.end <= sp.start {
+		return spans
+	}
+	idx := sort.Search(len(spans), func(i int) bool {
+		return spans[i].start >= sp.start
+	})
+	spans = append(spans, textSpanInterval{})
+	copy(spans[idx+1:], spans[idx:])
+	spans[idx] = sp
+	return spans
+}
+
+func finalizeSlotCoverage(slot *msgSlot) {
+	if slot.defaultTag.category == "" {
+		if len(slot.contentSpans) > 0 {
+			slot.defaultTag = slot.contentSpans[0].tag
+		} else {
+			slot.defaultTag = defaultTagForRole(slot.msg.Role)
+		}
+	}
+
+	// 补齐 Content 的所有间隙（如处理器之间拼接的 "\n\n" 分隔符），形成无缝分区。
+	if content := slot.msg.Content; len(content) > 0 {
+		if len(slot.contentSpans) == 0 {
+			slot.contentSpans = []textSpanInterval{{tag: slot.defaultTag, start: 0, end: len(content)}}
+		} else {
+			filled := make([]textSpanInterval, 0, len(slot.contentSpans)*2)
+			pos := 0
+			for _, sp := range slot.contentSpans {
+				if sp.start > pos {
+					gap := content[pos:sp.start]
+					if strings.TrimSpace(gap) == "" {
+						// 纯空白分隔符：用户模式摘要前插时归左段，其余处理器后拼时归右段。
+						if len(filled) > 0 && slot.msg.Role == model.RoleUser &&
+							filled[len(filled)-1].tag.source == "session_summary" {
+							filled[len(filled)-1].end = sp.start
+						} else {
+							sp.start = pos
+						}
+					} else {
+						filled = appendSpanMerged(filled, textSpanInterval{
+							tag:   slot.defaultTag,
+							start: pos,
+							end:   sp.start,
+						})
+					}
+				}
+				filled = appendSpanMerged(filled, sp)
+				pos = sp.end
+			}
+			if pos < len(content) {
+				gap := content[pos:]
+				if strings.TrimSpace(gap) == "" && len(filled) > 0 {
+					filled[len(filled)-1].end = len(content)
+				} else {
+					filled = appendSpanMerged(filled, textSpanInterval{
+						tag:   slot.defaultTag,
+						start: pos,
+						end:   len(content),
+					})
+				}
+			}
+			slot.contentSpans = filled
+		}
+	} else {
+		slot.contentSpans = nil
+	}
+
+	if len(slot.msg.ReasoningContent) > 0 && len(slot.reasoningSpans) == 0 {
+		slot.reasoningSpans = []textSpanInterval{{
+			tag:   slot.defaultTag,
+			start: 0,
+			end:   len(slot.msg.ReasoningContent),
+		}}
+	}
+	if len(slot.msg.ContentParts) > 0 && len(slot.partAttrs) != len(slot.msg.ContentParts) {
+		slot.partAttrs = make([]partAttribution, len(slot.msg.ContentParts))
+		for i := range slot.msg.ContentParts {
+			attr := partAttribution{tag: slot.defaultTag}
+			if slot.msg.ContentParts[i].Text != nil && len(*slot.msg.ContentParts[i].Text) > 0 {
+				attr.spans = []textSpanInterval{{
+					tag:   slot.defaultTag,
+					start: 0,
+					end:   len(*slot.msg.ContentParts[i].Text),
+				}}
+			}
+			slot.partAttrs[i] = attr
+		}
+	}
+	if len(slot.msg.ToolCalls) > 0 && len(slot.toolCallAttrs) != len(slot.msg.ToolCalls) {
+		slot.toolCallAttrs = make([]toolCallAttribution, len(slot.msg.ToolCalls))
+		for i := range slot.msg.ToolCalls {
+			attr := toolCallAttribution{metaTag: slot.defaultTag}
+			if len(slot.msg.ToolCalls[i].Function.Arguments) > 0 {
+				attr.argSpans = []textSpanInterval{{
+					tag:   slot.defaultTag,
+					start: 0,
+					end:   len(slot.msg.ToolCalls[i].Function.Arguments),
+				}}
+			}
+			slot.toolCallAttrs[i] = attr
+		}
+	}
+}
+
+// RecordPluginDelta 根据前后请求快照，在逐消息逐字段区间视图上精确更新增删改归因与工具来源。
 func (c *Collector) RecordPluginDelta(
 	pluginName string,
 	category model.ContextCategory,
@@ -546,163 +875,61 @@ func (c *Collector) RecordPluginDelta(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// 确保 preprocess 阶段的 entries 已绑定到 before.rawMsgs 对应的槽位。
 	if !c.slotsBound {
 		c.bindPreprocessSlotsLocked(before.rawMsgs)
 	}
 
-	// 1. 追踪插件动态新增或替换的工具（使用安全实例比较，防止动态 map 触发 panic）。
-	if pluginName != "" {
-		for name, t := range req.Tools {
-			prev, existed := before.tools[name]
-			if !existed || !sameToolInstance(prev, t) {
-				if c.dynamicToolMeta == nil {
-					c.dynamicToolMeta = make(map[string]dynamicToolBinding)
-				}
-				c.dynamicToolMeta[name] = dynamicToolBinding{
-					tool: t,
-					meta: tool.ToolMetadata{
-						Source: tool.SourcePlugin,
-						Group:  pluginName,
-					},
-				}
-			}
-		}
-		for name := range c.dynamicToolMeta {
-			if _, ok := req.Tools[name]; !ok {
-				delete(c.dynamicToolMeta, name)
-			}
-		}
-	}
+	// 1. 追踪插件或 BeforeModel 回调对 req.Tools 的新增、替换与删除（仅浅层判等，绝不读取私有共享字段）。
+	c.recordToolMapDeltaLocked(pluginName, before.tools, req.Tools)
 
-	// 若 slots 长度与 before.msgs 不一致（防御性对齐），按当前 before 重新对齐。
-	beforeMsgs := before.msgs
-	afterMsgs := req.Messages
-	if len(c.slots) != len(beforeMsgs) {
+	// 若槽位长度与 before 快照不一致，防御性按 before 重新对齐。
+	if len(c.slots) != len(before.rawMsgs) {
 		c.slotsBound = false
 		c.bindPreprocessSlotsLocked(before.rawMsgs)
 	}
 
-	// 2. 公共前缀与公共后缀精确比对。
+	afterMsgs := req.Messages
+	afterHashes := make([]uint64, len(afterMsgs))
+	for i := range afterMsgs {
+		afterHashes[i] = computeMessageHash(&afterMsgs[i])
+	}
+
+	// 2. 精确剥离公共前缀与公共后缀（含 Content、ReasoningContent、ContentParts、ToolCalls 全字段）。
 	prefix := 0
-	for prefix < len(beforeMsgs) && prefix < len(afterMsgs) && msgMatchesSnapshot(afterMsgs[prefix], beforeMsgs[prefix]) {
+	for prefix < len(before.rawMsgs) && prefix < len(afterMsgs) &&
+		before.hashes[prefix] == afterHashes[prefix] &&
+		messagesEqual(&before.rawMsgs[prefix], &afterMsgs[prefix]) {
 		prefix++
 	}
 	suffix := 0
-	for suffix < len(beforeMsgs)-prefix && suffix < len(afterMsgs)-prefix &&
-		msgMatchesSnapshot(afterMsgs[len(afterMsgs)-1-suffix], beforeMsgs[len(beforeMsgs)-1-suffix]) {
+	for suffix < len(before.rawMsgs)-prefix && suffix < len(afterMsgs)-prefix {
+		bi := len(before.rawMsgs) - 1 - suffix
+		ai := len(afterMsgs) - 1 - suffix
+		if before.hashes[bi] != afterHashes[ai] || !messagesEqual(&before.rawMsgs[bi], &afterMsgs[ai]) {
+			break
+		}
 		suffix++
 	}
 
 	beforeSlotsMid := c.slots[prefix : len(c.slots)-suffix]
-	beforeMsgsMid := beforeMsgs[prefix : len(beforeMsgs)-suffix]
 	afterMsgsMid := afterMsgs[prefix : len(afterMsgs)-suffix]
-	if len(beforeMsgsMid) == 0 && len(afterMsgsMid) == 0 {
+	afterHashesMid := afterHashes[prefix : len(afterHashes)-suffix]
+	if len(beforeSlotsMid) == 0 && len(afterMsgsMid) == 0 {
 		return
 	}
 
-	catForRole := func(r model.Role) model.ContextCategory {
+	editTagForRole := func(r model.Role) provenanceTag {
+		cat := category
 		if r != model.RoleSystem && pluginName == "" && source == "before_model_callback" {
-			return model.ContextCategoryConversation
+			cat = model.ContextCategoryConversation
 		}
-		return category
+		return provenanceTag{category: cat, source: source, detail: pluginName}
 	}
 
-	// 3. 在中间差异区间内，按同角色顺序配对原地修改的槽位；多余的旧槽位视为删除，多余的新消息视为新增。
-	paired := 0
-	for paired < len(beforeMsgsMid) && paired < len(afterMsgsMid) &&
-		beforeMsgsMid[paired].role == afterMsgsMid[paired].Role &&
-		beforeMsgsMid[paired].toolID == afterMsgsMid[paired].ToolID {
-		paired++
-	}
+	// 3. 在中间差异区间先通过 LCS 锁定所有未变化消息锚点（解决首尾同时插入/中间移位），
+	//    再在相邻锚点之间的子区间内按角色与内容相似度配对原地编辑、新增和删除。
+	newMidSlots := alignAndEditSlots(beforeSlotsMid, afterMsgsMid, afterHashesMid, editTagForRole)
 
-	newMidSlots := make([]msgSlot, 0, len(afterMsgsMid))
-	for i := 0; i < paired; i++ {
-		slot := cloneSlot(beforeSlotsMid[i])
-		bm := beforeMsgsMid[i]
-		am := afterMsgsMid[i]
-		slot.snap = snapshotOfMessage(am)
-		amParts := joinContentPartsText(am.ContentParts)
-		editCat := catForRole(am.Role)
-
-		// 处理 Content 变化（支持追加、前置、正中插入、局部修改、整段替换）。
-		if bm.content != am.Content {
-			removed, added := diffTextSpan(bm.content, am.Content)
-			switch {
-			case removed == "":
-				// 纯新增（追加、前置或正中插入）：完整保留既有全部 spans，仅追加新增片段。
-				if added != "" {
-					slot.spans = append(slot.spans, textSpan{
-						category: editCat,
-						source:   source,
-						detail:   pluginName,
-						role:     am.Role,
-						text:     added,
-					})
-				}
-			case removed == bm.content:
-				// 整条正文被完全替换：撤销该宿主上的所有旧 spans，仅保留新内容归属。
-				slot.spans = nil
-				if am.Content != "" {
-					slot.spans = append(slot.spans, textSpan{
-						category: editCat,
-						source:   source,
-						detail:   pluginName,
-						role:     am.Role,
-						text:     am.Content,
-					})
-				}
-			default:
-				// 局部修改：从受影响的旧 span 中扣除 removed，再追加 added。
-				applyRemovedToSlotSpans(&slot, removed)
-				if added != "" {
-					slot.spans = append(slot.spans, textSpan{
-						category: editCat,
-						source:   source,
-						detail:   pluginName,
-						role:     am.Role,
-						text:     added,
-					})
-				}
-			}
-		}
-
-		// 处理 ContentParts 文本变化。
-		if bm.partsText != amParts {
-			removedP, addedP := diffTextSpan(bm.partsText, amParts)
-			if removedP != "" {
-				applyRemovedToSlotSpans(&slot, removedP)
-			}
-			if addedP != "" {
-				slot.spans = append(slot.spans, textSpan{
-					category: editCat,
-					source:   source,
-					detail:   pluginName,
-					role:     am.Role,
-					text:     addedP,
-				})
-			}
-		}
-		newMidSlots = append(newMidSlots, slot)
-	}
-
-	// 新增的未配对消息 -> 创建独立新槽位。
-	for i := paired; i < len(afterMsgsMid); i++ {
-		am := afterMsgsMid[i]
-		mc := am
-		newMidSlots = append(newMidSlots, msgSlot{
-			snap: snapshotOfMessage(am),
-			spans: []textSpan{{
-				category: catForRole(am.Role),
-				source:   source,
-				detail:   pluginName,
-				role:     am.Role,
-				msg:      &mc,
-			}},
-		})
-	}
-
-	// 重组完整 slots（被删除的 beforeSlotsMid[paired:] 及其所有 spans 自动撤销）。
 	updated := make([]msgSlot, 0, prefix+len(newMidSlots)+suffix)
 	updated = append(updated, c.slots[:prefix]...)
 	updated = append(updated, newMidSlots...)
@@ -710,39 +937,639 @@ func (c *Collector) RecordPluginDelta(
 	c.slots = updated
 }
 
-func applyRemovedToSlotSpans(slot *msgSlot, removed string) {
-	if slot == nil || removed == "" {
+func (c *Collector) recordToolMapDeltaLocked(
+	pluginName string,
+	beforeTools map[string]tool.Tool,
+	afterTools map[string]tool.Tool,
+) {
+	if pluginName != "" {
+		for name, t := range afterTools {
+			prev, existed := beforeTools[name]
+			if !existed || !sameToolInstance(prev, t) {
+				if c.dynamicToolMeta == nil {
+					c.dynamicToolMeta = make(map[string]tool.ToolMetadata)
+				}
+				c.dynamicToolMeta[name] = tool.ToolMetadata{
+					Source: tool.SourcePlugin,
+					Group:  pluginName,
+				}
+				delete(c.clearedToolOrigins, name)
+			}
+		}
+		for name := range beforeTools {
+			if _, ok := afterTools[name]; !ok {
+				delete(c.dynamicToolMeta, name)
+				if c.clearedToolOrigins == nil {
+					c.clearedToolOrigins = make(map[string]bool)
+				}
+				c.clearedToolOrigins[name] = true
+			}
+		}
 		return
 	}
-	kept := slot.spans[:0]
-	deducted := false
-	for _, sp := range slot.spans {
-		if !deducted {
-			if sp.msg != nil && strings.Contains(sp.msg.Content, removed) {
-				mc := *sp.msg
-				idx := strings.LastIndex(mc.Content, removed)
-				mc.Content = mc.Content[:idx] + mc.Content[idx+len(removed):]
-				sp.msg = &mc
-				deducted = true
-			} else if sp.text != "" && strings.Contains(sp.text, removed) {
-				idx := strings.LastIndex(sp.text, removed)
-				sp.text = sp.text[:idx] + sp.text[idx+len(removed):]
-				deducted = true
-				if strings.TrimSpace(sp.text) == "" {
-					continue
+
+	// 非插件的普通 BeforeModel 回调新增、替换或删除工具时，清除原有的插件/扩展来源标记。
+	for name, t := range afterTools {
+		prev, existed := beforeTools[name]
+		if !existed || !sameToolInstance(prev, t) {
+			delete(c.dynamicToolMeta, name)
+			if c.clearedToolOrigins == nil {
+				c.clearedToolOrigins = make(map[string]bool)
+			}
+			c.clearedToolOrigins[name] = true
+		}
+	}
+	for name := range beforeTools {
+		if _, ok := afterTools[name]; !ok {
+			delete(c.dynamicToolMeta, name)
+			if c.clearedToolOrigins == nil {
+				c.clearedToolOrigins = make(map[string]bool)
+			}
+			c.clearedToolOrigins[name] = true
+		}
+	}
+}
+
+type indexPair struct {
+	b int
+	a int
+}
+
+// findExactMessageAnchors 使用 LCS 在中间差异窗口内找到所有完全未变化的原有消息锚点。
+func findExactMessageAnchors(
+	beforeSlots []msgSlot,
+	afterMsgs []model.Message,
+	afterHashes []uint64,
+) []indexPair {
+	m, n := len(beforeSlots), len(afterMsgs)
+	if m == 0 || n == 0 {
+		return nil
+	}
+	// 超大消息窗口降级为基于哈希桶的有序贪心匹配，防止 O(m*n) 内存膨胀。
+	if m*n > 40000 {
+		buckets := make(map[uint64][]int, m)
+		for i := range beforeSlots {
+			buckets[beforeSlots[i].msgHash] = append(buckets[beforeSlots[i].msgHash], i)
+		}
+		var anchors []indexPair
+		lastB := -1
+		for j := range afterMsgs {
+			for _, i := range buckets[afterHashes[j]] {
+				if i > lastB && messagesEqual(&beforeSlots[i].msg, &afterMsgs[j]) {
+					anchors = append(anchors, indexPair{b: i, a: j})
+					lastB = i
+					break
 				}
 			}
 		}
-		kept = append(kept, sp)
+		return anchors
 	}
-	slot.spans = kept
+
+	dp := make([]int, (m+1)*(n+1))
+	stride := n + 1
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if beforeSlots[i].msgHash == afterHashes[j] &&
+				messagesEqual(&beforeSlots[i].msg, &afterMsgs[j]) {
+				dp[i*stride+j] = dp[(i+1)*stride+(j+1)] + 1
+			} else {
+				down := dp[(i+1)*stride+j]
+				right := dp[i*stride+(j+1)]
+				if down >= right {
+					dp[i*stride+j] = down
+				} else {
+					dp[i*stride+j] = right
+				}
+			}
+		}
+	}
+
+	anchors := make([]indexPair, 0, dp[0])
+	i, j := 0, 0
+	for i < m && j < n {
+		if beforeSlots[i].msgHash == afterHashes[j] &&
+			messagesEqual(&beforeSlots[i].msg, &afterMsgs[j]) {
+			anchors = append(anchors, indexPair{b: i, a: j})
+			i++
+			j++
+		} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
+			i++
+		} else {
+			j++
+		}
+	}
+	return anchors
+}
+
+func alignAndEditSlots(
+	beforeSlots []msgSlot,
+	afterMsgs []model.Message,
+	afterHashes []uint64,
+	editTagForRole func(model.Role) provenanceTag,
+) []msgSlot {
+	anchors := findExactMessageAnchors(beforeSlots, afterMsgs, afterHashes)
+	out := make([]msgSlot, 0, len(afterMsgs))
+	prevB, prevA := 0, 0
+	for _, anc := range anchors {
+		out = append(out, alignGapEdits(
+			beforeSlots[prevB:anc.b],
+			afterMsgs[prevA:anc.a],
+			editTagForRole,
+		)...)
+		out = append(out, cloneSlot(beforeSlots[anc.b]))
+		prevB = anc.b + 1
+		prevA = anc.a + 1
+	}
+	out = append(out, alignGapEdits(
+		beforeSlots[prevB:],
+		afterMsgs[prevA:],
+		editTagForRole,
+	)...)
+	return out
+}
+
+// alignGapEdits 对相邻精确锚点之间的差异片段按 (Role, ToolID) 与内容相似度做保序最优配对。
+func alignGapEdits(
+	bSlots []msgSlot,
+	aMsgs []model.Message,
+	editTagForRole func(model.Role) provenanceTag,
+) []msgSlot {
+	if len(aMsgs) == 0 {
+		return nil
+	}
+	if len(bSlots) == 0 {
+		out := make([]msgSlot, len(aMsgs))
+		for i := range aMsgs {
+			out[i] = newSlotFromMessage(aMsgs[i], editTagForRole(aMsgs[i].Role))
+		}
+		return out
+	}
+
+	m, n := len(bSlots), len(aMsgs)
+	if m == 1 && n == 1 && canPairMessage(&bSlots[0].msg, &aMsgs[0]) {
+		return []msgSlot{applyMessageEdit(bSlots[0], aMsgs[0], editTagForRole(aMsgs[0].Role))}
+	}
+
+	var pairs []indexPair
+	if m*n <= 10000 {
+		dp := make([]int, (m+1)*(n+1))
+		stride := n + 1
+		for i := m - 1; i >= 0; i-- {
+			for j := n - 1; j >= 0; j-- {
+				best := dp[(i+1)*stride+j]
+				if right := dp[i*stride+(j+1)]; right > best {
+					best = right
+				}
+				if canPairMessage(&bSlots[i].msg, &aMsgs[j]) {
+					score := messagePairScore(&bSlots[i].msg, &aMsgs[j]) + dp[(i+1)*stride+(j+1)]
+					if score > best {
+						best = score
+					}
+				}
+				dp[i*stride+j] = best
+			}
+		}
+		i, j := 0, 0
+		for i < m && j < n {
+			if canPairMessage(&bSlots[i].msg, &aMsgs[j]) &&
+				dp[i*stride+j] == messagePairScore(&bSlots[i].msg, &aMsgs[j])+dp[(i+1)*stride+(j+1)] {
+				pairs = append(pairs, indexPair{b: i, a: j})
+				i++
+				j++
+			} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
+				i++
+			} else {
+				j++
+			}
+		}
+	} else {
+		i, j := 0, 0
+		for i < m && j < n {
+			if canPairMessage(&bSlots[i].msg, &aMsgs[j]) {
+				pairs = append(pairs, indexPair{b: i, a: j})
+				i++
+				j++
+			} else {
+				j++
+			}
+		}
+	}
+
+	matchedA := make(map[int]int, len(pairs))
+	for _, p := range pairs {
+		matchedA[p.a] = p.b
+	}
+	out := make([]msgSlot, 0, n)
+	for j := range aMsgs {
+		tag := editTagForRole(aMsgs[j].Role)
+		if bi, ok := matchedA[j]; ok {
+			out = append(out, applyMessageEdit(bSlots[bi], aMsgs[j], tag))
+		} else {
+			out = append(out, newSlotFromMessage(aMsgs[j], tag))
+		}
+	}
+	return out
+}
+
+func canPairMessage(before, after *model.Message) bool {
+	return before.Role == after.Role && before.ToolID == after.ToolID
+}
+
+func messagePairScore(before, after *model.Message) int {
+	score := 1
+	score += sharedEdgeBytes(before.Content, after.Content)
+	score += sharedEdgeBytes(before.ReasoningContent, after.ReasoningContent)
+	if len(before.ContentParts) > 0 && len(after.ContentParts) > 0 {
+		score += 4
+	}
+	if len(before.ToolCalls) > 0 && len(after.ToolCalls) > 0 {
+		score += 4
+	}
+	return score
+}
+
+func sharedEdgeBytes(a, b string) int {
+	if a == "" || b == "" {
+		return 0
+	}
+	p := 0
+	for p < len(a) && p < len(b) && a[p] == b[p] {
+		p++
+	}
+	s := 0
+	for s < len(a)-p && s < len(b)-p && a[len(a)-1-s] == b[len(b)-1-s] {
+		s++
+	}
+	return p + s
+}
+
+// applyMessageEdit 独立更新配对消息槽位的四个可计数字段，互不干扰：
+// 替换 Content 不会丢失未改动的 ContentParts；修改或删除 ContentParts/ToolCalls 也不会残留旧归属。
+func applyMessageEdit(before msgSlot, afterMsg model.Message, editTag provenanceTag) msgSlot {
+	slot := cloneSlot(before)
+	after := cloneSingleMessage(afterMsg)
+
+	if slot.msg.Content != after.Content {
+		slot.contentSpans = applyStringEdit(slot.msg.Content, after.Content, slot.contentSpans, editTag)
+	}
+	if slot.msg.ReasoningContent != after.ReasoningContent {
+		slot.reasoningSpans = applyStringEdit(slot.msg.ReasoningContent, after.ReasoningContent, slot.reasoningSpans, editTag)
+	}
+	if !contentPartsEqual(slot.msg.ContentParts, after.ContentParts) {
+		slot.partAttrs = applyContentPartsEdit(slot.msg.ContentParts, slot.partAttrs, after.ContentParts, editTag)
+	}
+	if !toolCallsEqual(slot.msg.ToolCalls, after.ToolCalls) {
+		slot.toolCallAttrs = applyToolCallsEdit(slot.msg.ToolCalls, slot.toolCallAttrs, after.ToolCalls, editTag)
+	}
+
+	slot.msg = after
+	slot.msgHash = computeMessageHash(&slot.msg)
+	return slot
+}
+
+func applyContentPartsEdit(
+	beforeParts []model.ContentPart,
+	beforeAttrs []partAttribution,
+	afterParts []model.ContentPart,
+	editTag provenanceTag,
+) []partAttribution {
+	if len(afterParts) == 0 {
+		return nil
+	}
+	newPartAttr := func(p model.ContentPart) partAttribution {
+		attr := partAttribution{tag: editTag}
+		if p.Text != nil && len(*p.Text) > 0 {
+			attr.spans = []textSpanInterval{{tag: editTag, start: 0, end: len(*p.Text)}}
+		}
+		return attr
+	}
+	if len(beforeParts) == 0 || len(beforeAttrs) != len(beforeParts) {
+		out := make([]partAttribution, len(afterParts))
+		for i := range afterParts {
+			out[i] = newPartAttr(afterParts[i])
+		}
+		return out
+	}
+
+	// 公共前缀与公共后缀精确匹配未改动块。
+	prefix := 0
+	for prefix < len(beforeParts) && prefix < len(afterParts) &&
+		contentPartEqual(&beforeParts[prefix], &afterParts[prefix]) {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(beforeParts)-prefix && suffix < len(afterParts)-prefix &&
+		contentPartEqual(&beforeParts[len(beforeParts)-1-suffix], &afterParts[len(afterParts)-1-suffix]) {
+		suffix++
+	}
+
+	bMid := beforeParts[prefix : len(beforeParts)-suffix]
+	aMid := afterParts[prefix : len(afterParts)-suffix]
+	bAttrsMid := beforeAttrs[prefix : len(beforeAttrs)-suffix]
+
+	out := make([]partAttribution, 0, len(afterParts))
+	for i := 0; i < prefix; i++ {
+		out = append(out, clonePartAttr(beforeAttrs[i]))
+	}
+
+	// 在中间区域对相同类型的文本块按序配对应用精确字节区间编辑，非匹配项视作新增/删除。
+	usedB := make([]bool, len(bMid))
+	for j := range aMid {
+		ap := aMid[j]
+		// 优先寻找完全相等的未占用旧块（应对中间插入/重排）。
+		matchedExact := -1
+		for i := range bMid {
+			if !usedB[i] && contentPartEqual(&bMid[i], &ap) {
+				matchedExact = i
+				break
+			}
+		}
+		if matchedExact >= 0 {
+			usedB[matchedExact] = true
+			out = append(out, clonePartAttr(bAttrsMid[matchedExact]))
+			continue
+		}
+		// 其次按最大边缘文本相似度配对同类型文本块执行区间编辑。
+		matchedText := -1
+		bestOverlap := -1
+		if ap.Text != nil {
+			for i := range bMid {
+				if !usedB[i] && bMid[i].Type == ap.Type && bMid[i].Text != nil {
+					if ov := sharedEdgeBytes(*bMid[i].Text, *ap.Text); ov > bestOverlap {
+						bestOverlap = ov
+						matchedText = i
+					}
+				}
+			}
+		}
+		if matchedText >= 0 {
+			usedB[matchedText] = true
+			attr := clonePartAttr(bAttrsMid[matchedText])
+			attr.spans = applyStringEdit(*bMid[matchedText].Text, *ap.Text, attr.spans, editTag)
+			if len(attr.spans) == 1 {
+				attr.tag = attr.spans[0].tag
+			}
+			out = append(out, attr)
+			continue
+		}
+		out = append(out, newPartAttr(ap))
+	}
+
+	for i := len(beforeAttrs) - suffix; i < len(beforeAttrs); i++ {
+		out = append(out, clonePartAttr(beforeAttrs[i]))
+	}
+	return out
+}
+
+func applyToolCallsEdit(
+	beforeTCs []model.ToolCall,
+	beforeAttrs []toolCallAttribution,
+	afterTCs []model.ToolCall,
+	editTag provenanceTag,
+) []toolCallAttribution {
+	if len(afterTCs) == 0 {
+		return nil
+	}
+	newTCAttr := func(tc model.ToolCall) toolCallAttribution {
+		attr := toolCallAttribution{metaTag: editTag}
+		if len(tc.Function.Arguments) > 0 {
+			attr.argSpans = []textSpanInterval{{tag: editTag, start: 0, end: len(tc.Function.Arguments)}}
+		}
+		return attr
+	}
+	if len(beforeTCs) == 0 || len(beforeAttrs) != len(beforeTCs) {
+		out := make([]toolCallAttribution, len(afterTCs))
+		for i := range afterTCs {
+			out[i] = newTCAttr(afterTCs[i])
+		}
+		return out
+	}
+
+	usedB := make([]bool, len(beforeTCs))
+	out := make([]toolCallAttribution, 0, len(afterTCs))
+	for j := range afterTCs {
+		atc := afterTCs[j]
+		matched := -1
+		// 优先按 ID 精确匹配，其次按相同位置回退匹配。
+		if atc.ID != "" {
+			for i := range beforeTCs {
+				if !usedB[i] && beforeTCs[i].ID == atc.ID {
+					matched = i
+					break
+				}
+			}
+		}
+		if matched < 0 && j < len(beforeTCs) && !usedB[j] {
+			matched = j
+		}
+		if matched < 0 {
+			out = append(out, newTCAttr(atc))
+			continue
+		}
+		usedB[matched] = true
+		btc := beforeTCs[matched]
+		if toolCallEqual(&btc, &atc) {
+			out = append(out, cloneToolCallAttr(beforeAttrs[matched]))
+			continue
+		}
+		attr := cloneToolCallAttr(beforeAttrs[matched])
+		if btc.Type != atc.Type || btc.ID != atc.ID ||
+			btc.Function.Name != atc.Function.Name ||
+			btc.Function.Description != atc.Function.Description {
+			attr.metaTag = editTag
+		}
+		oldArgs := string(btc.Function.Arguments)
+		newArgs := string(atc.Function.Arguments)
+		if oldArgs != newArgs {
+			attr.argSpans = applyStringEdit(oldArgs, newArgs, attr.argSpans, editTag)
+		}
+		out = append(out, attr)
+	}
+	return out
+}
+
+// diffByteRange 按完整 UTF-8 rune 边界计算 before -> after 的最小差异区间：
+// before[editStart:editEnd] 被替换为 after[editStart:editStart+insLen]。
+func diffByteRange(before, after string) (editStart, editEnd, insLen int) {
+	prefix := 0
+	for prefix < len(before) && prefix < len(after) {
+		rb, sb := utf8.DecodeRuneInString(before[prefix:])
+		ra, sa := utf8.DecodeRuneInString(after[prefix:])
+		if rb != ra || sb != sa {
+			break
+		}
+		prefix += sb
+	}
+	suffix := 0
+	remBefore := len(before) - prefix
+	remAfter := len(after) - prefix
+	for suffix < remBefore && suffix < remAfter {
+		rb, sb := utf8.DecodeLastRuneInString(before[:len(before)-suffix])
+		ra, sa := utf8.DecodeLastRuneInString(after[:len(after)-suffix])
+		if rb != ra || sb != sa {
+			break
+		}
+		suffix += sb
+	}
+	editStart = prefix
+	editEnd = len(before) - suffix
+	insLen = len(after) - prefix - suffix
+	return editStart, editEnd, insLen
+}
+
+// applyStringEdit 将 before -> after 的文本编辑按精确字节区间映射到 spans 上：
+//   - 与删除区间 [editStart, editEnd) 重叠的旧区间按交集裁剪（支持跨多来源删除与重复文本定位删除）；
+//   - 若同一次回调同时在原文本前后包裹新增内容（before 整体作为子串保留在 after 中），保留所有原区间；
+//   - 插入区间 [editStart, editStart+insLen) 归属 editTag，右侧区间按净位移 delta 平移。
+func applyStringEdit(
+	before, after string,
+	spans []textSpanInterval,
+	editTag provenanceTag,
+) []textSpanInterval {
+	if before == after {
+		return spans
+	}
+	if len(after) == 0 {
+		return nil
+	}
+	if len(before) == 0 {
+		return []textSpanInterval{{tag: editTag, start: 0, end: len(after)}}
+	}
+
+	editStart, editEnd, insLen := diffByteRange(before, after)
+
+	// 处理单次回调同时前插与后追加（原文本完整保留在 after 中间）。
+	if editStart == 0 && editEnd == len(before) && len(after) > len(before) {
+		if idx := strings.Index(after, before); idx > 0 {
+			out := make([]textSpanInterval, 0, len(spans)+2)
+			out = appendSpanMerged(out, textSpanInterval{tag: editTag, start: 0, end: idx})
+			for _, sp := range spans {
+				if sp.end > sp.start {
+					out = appendSpanMerged(out, textSpanInterval{
+						tag:   sp.tag,
+						start: sp.start + idx,
+						end:   sp.end + idx,
+					})
+				}
+			}
+			if idx+len(before) < len(after) {
+				out = appendSpanMerged(out, textSpanInterval{
+					tag:   editTag,
+					start: idx + len(before),
+					end:   len(after),
+				})
+			}
+			return out
+		}
+	}
+
+	delta := insLen - (editEnd - editStart)
+	out := make([]textSpanInterval, 0, len(spans)+2)
+	inserted := false
+	insertNew := func() {
+		if inserted || insLen <= 0 {
+			return
+		}
+		inserted = true
+		out = appendSpanMerged(out, textSpanInterval{
+			tag:   editTag,
+			start: editStart,
+			end:   editStart + insLen,
+		})
+	}
+
+	for _, sp := range spans {
+		if sp.end <= sp.start {
+			continue
+		}
+		if sp.start < editStart {
+			leftEnd := sp.end
+			if leftEnd > editStart {
+				leftEnd = editStart
+			}
+			if leftEnd > sp.start {
+				out = appendSpanMerged(out, textSpanInterval{
+					tag:   sp.tag,
+					start: sp.start,
+					end:   leftEnd,
+				})
+			}
+		}
+		if sp.end >= editStart && !inserted {
+			insertNew()
+		}
+		if sp.end > editEnd {
+			rightStart := sp.start
+			if rightStart < editEnd {
+				rightStart = editEnd
+			}
+			if sp.end > rightStart {
+				out = appendSpanMerged(out, textSpanInterval{
+					tag:   sp.tag,
+					start: rightStart + delta,
+					end:   sp.end + delta,
+				})
+			}
+		}
+	}
+	insertNew()
+	return out
+}
+
+func appendSpanMerged(out []textSpanInterval, sp textSpanInterval) []textSpanInterval {
+	if sp.end <= sp.start {
+		return out
+	}
+	if n := len(out); n > 0 && out[n-1].tag == sp.tag && out[n-1].end == sp.start {
+		out[n-1].end = sp.end
+		return out
+	}
+	return append(out, sp)
+}
+
+func clonePartAttr(a partAttribution) partAttribution {
+	cp := partAttribution{tag: a.tag}
+	if len(a.spans) > 0 {
+		cp.spans = make([]textSpanInterval, len(a.spans))
+		copy(cp.spans, a.spans)
+	}
+	return cp
+}
+
+func cloneToolCallAttr(a toolCallAttribution) toolCallAttribution {
+	cp := toolCallAttribution{metaTag: a.metaTag}
+	if len(a.argSpans) > 0 {
+		cp.argSpans = make([]textSpanInterval, len(a.argSpans))
+		copy(cp.argSpans, a.argSpans)
+	}
+	return cp
 }
 
 func cloneSlot(s msgSlot) msgSlot {
-	cp := msgSlot{snap: s.snap}
-	if len(s.spans) > 0 {
-		cp.spans = make([]textSpan, len(s.spans))
-		copy(cp.spans, s.spans)
+	cp := msgSlot{
+		msg:        cloneSingleMessage(s.msg),
+		msgHash:    s.msgHash,
+		defaultTag: s.defaultTag,
+	}
+	if len(s.contentSpans) > 0 {
+		cp.contentSpans = make([]textSpanInterval, len(s.contentSpans))
+		copy(cp.contentSpans, s.contentSpans)
+	}
+	if len(s.reasoningSpans) > 0 {
+		cp.reasoningSpans = make([]textSpanInterval, len(s.reasoningSpans))
+		copy(cp.reasoningSpans, s.reasoningSpans)
+	}
+	if len(s.partAttrs) > 0 {
+		cp.partAttrs = make([]partAttribution, len(s.partAttrs))
+		for i := range s.partAttrs {
+			cp.partAttrs[i] = clonePartAttr(s.partAttrs[i])
+		}
+	}
+	if len(s.toolCallAttrs) > 0 {
+		cp.toolCallAttrs = make([]toolCallAttribution, len(s.toolCallAttrs))
+		for i := range s.toolCallAttrs {
+			cp.toolCallAttrs[i] = cloneToolCallAttr(s.toolCallAttrs[i])
+		}
 	}
 	return cp
 }
@@ -758,62 +1585,233 @@ func cloneSlots(src []msgSlot) []msgSlot {
 	return dst
 }
 
-// diffTextSpan 按完整 UTF-8 rune 边界返回 (removed, added) 差异区间。
-func diffTextSpan(before, after string) (string, string) {
-	if before == after {
-		return "", ""
-	}
-	prefixBytes := 0
-	for prefixBytes < len(before) && prefixBytes < len(after) {
-		rb, sb := utf8.DecodeRuneInString(before[prefixBytes:])
-		ra, sa := utf8.DecodeRuneInString(after[prefixBytes:])
-		if rb != ra || sb != sa {
-			break
+// singleTagOfSlot 检查消息槽位的所有非空字段是否归属同一个来源；
+// 若是，则直接对整条原始消息调用一次 CountTokens，避免拆分计数带来的舍入偏差。
+func singleTagOfSlot(slot *msgSlot) (provenanceTag, bool) {
+	var tag provenanceTag
+	set := false
+	check := func(t provenanceTag) bool {
+		if !set {
+			tag = t
+			set = true
+			return true
 		}
-		prefixBytes += sb
+		return tag == t
 	}
-	suffixBytes := 0
-	remBefore := len(before) - prefixBytes
-	remAfter := len(after) - prefixBytes
-	for suffixBytes < remBefore && suffixBytes < remAfter {
-		rb, sb := utf8.DecodeLastRuneInString(before[:len(before)-suffixBytes])
-		ra, sa := utf8.DecodeLastRuneInString(after[:len(after)-suffixBytes])
-		if rb != ra || sb != sa {
-			break
+	if len(slot.msg.Content) > 0 {
+		for _, sp := range slot.contentSpans {
+			if sp.end > sp.start && !check(sp.tag) {
+				return provenanceTag{}, false
+			}
 		}
-		suffixBytes += sb
 	}
-	removed := before[prefixBytes : len(before)-suffixBytes]
-	added := after[prefixBytes : len(after)-suffixBytes]
-	return removed, strings.TrimSpace(added)
+	if len(slot.msg.ReasoningContent) > 0 {
+		for _, sp := range slot.reasoningSpans {
+			if sp.end > sp.start && !check(sp.tag) {
+				return provenanceTag{}, false
+			}
+		}
+	}
+	for i := range slot.msg.ContentParts {
+		if i >= len(slot.partAttrs) {
+			return provenanceTag{}, false
+		}
+		attr := &slot.partAttrs[i]
+		if slot.msg.ContentParts[i].Text != nil && len(*slot.msg.ContentParts[i].Text) > 0 {
+			for _, sp := range attr.spans {
+				if sp.end > sp.start && !check(sp.tag) {
+					return provenanceTag{}, false
+				}
+			}
+		} else if !check(attr.tag) {
+			return provenanceTag{}, false
+		}
+	}
+	for i := range slot.msg.ToolCalls {
+		if i >= len(slot.toolCallAttrs) {
+			return provenanceTag{}, false
+		}
+		attr := &slot.toolCallAttrs[i]
+		if !check(attr.metaTag) {
+			return provenanceTag{}, false
+		}
+		if len(slot.msg.ToolCalls[i].Function.Arguments) > 0 {
+			for _, sp := range attr.argSpans {
+				if sp.end > sp.start && !check(sp.tag) {
+					return provenanceTag{}, false
+				}
+			}
+		}
+	}
+	return tag, set
+}
+
+type tagTextGroup struct {
+	tag  provenanceTag
+	text string
+}
+
+// groupTextSpansByTag 按首次出现顺序汇总同一来源的所有区间切片，避免中间插入拆段造成重复下取整偏差。
+func groupTextSpansByTag(full string, spans []textSpanInterval) []tagTextGroup {
+	if len(full) == 0 || len(spans) == 0 {
+		return nil
+	}
+	order := make([]provenanceTag, 0, len(spans))
+	builders := make(map[provenanceTag]*strings.Builder, len(spans))
+	for _, sp := range spans {
+		s, e := sp.start, sp.end
+		if s < 0 {
+			s = 0
+		}
+		if e > len(full) {
+			e = len(full)
+		}
+		if e <= s {
+			continue
+		}
+		b, exists := builders[sp.tag]
+		if !exists {
+			b = &strings.Builder{}
+			builders[sp.tag] = b
+			order = append(order, sp.tag)
+		}
+		b.WriteString(full[s:e])
+	}
+	out := make([]tagTextGroup, 0, len(order))
+	for _, tag := range order {
+		if txt := builders[tag].String(); txt != "" {
+			out = append(out, tagTextGroup{tag: tag, text: txt})
+		}
+	}
+	return out
 }
 
 func countSlotSpans(ctx context.Context, counter model.TokenCounter, slots []msgSlot) []model.ContextSegment {
 	segments := make([]model.ContextSegment, 0, len(slots)*2)
-	for _, slot := range slots {
-		for _, sp := range slot.spans {
-			var tokens int
-			if sp.msg != nil {
-				if t, err := counter.CountTokens(ctx, *sp.msg); err == nil {
-					tokens = t
+	addSeg := func(tag provenanceTag, tokens int) {
+		if tokens <= 0 {
+			return
+		}
+		segments = append(segments, model.ContextSegment{
+			Category:        tag.category,
+			Source:          tag.source,
+			Detail:          tag.detail,
+			EstimatedTokens: tokens,
+		})
+	}
+
+	for i := range slots {
+		slot := &slots[i]
+		// 单来源快路径：直接对整条原始消息计一次 Token，精确匹配模型侧计数行为。
+		if tag, ok := singleTagOfSlot(slot); ok {
+			if t, err := counter.CountTokens(ctx, slot.msg); err == nil && t > 0 {
+				addSeg(tag, t)
+			}
+			continue
+		}
+
+		// 1. 统计 Content 各来源区间。
+		for _, grp := range groupTextSpansByTag(slot.msg.Content, slot.contentSpans) {
+			if t, err := counter.CountTokens(ctx, model.Message{
+				Role:    slot.msg.Role,
+				Content: grp.text,
+			}); err == nil && t > 0 {
+				addSeg(grp.tag, t)
+			}
+		}
+
+		// 2. 统计 ReasoningContent 各来源区间。
+		for _, grp := range groupTextSpansByTag(slot.msg.ReasoningContent, slot.reasoningSpans) {
+			if t, err := counter.CountTokens(ctx, model.Message{
+				Role:             slot.msg.Role,
+				ReasoningContent: grp.text,
+			}); err == nil && t > 0 {
+				addSeg(grp.tag, t)
+			}
+		}
+
+		// 3. 逐块统计 ContentParts。
+		for j := range slot.msg.ContentParts {
+			p := slot.msg.ContentParts[j]
+			tag := slot.defaultTag
+			var spans []textSpanInterval
+			if j < len(slot.partAttrs) {
+				tag = slot.partAttrs[j].tag
+				spans = slot.partAttrs[j].spans
+			}
+			if p.Text != nil && len(*p.Text) > 0 && len(spans) > 0 {
+				groups := groupTextSpansByTag(*p.Text, spans)
+				for _, grp := range groups {
+					txt := grp.text
+					if t, err := counter.CountTokens(ctx, model.Message{
+						Role: slot.msg.Role,
+						ContentParts: []model.ContentPart{{
+							Type: p.Type,
+							Text: &txt,
+						}},
+					}); err == nil && t > 0 {
+						addSeg(grp.tag, t)
+					}
 				}
-			} else if sp.text != "" {
+			} else {
 				if t, err := counter.CountTokens(ctx, model.Message{
-					Role:    sp.role,
-					Content: sp.text,
-				}); err == nil {
-					tokens = t
+					Role:         slot.msg.Role,
+					ContentParts: []model.ContentPart{p},
+				}); err == nil && t > 0 {
+					addSeg(tag, t)
 				}
 			}
-			if tokens <= 0 {
+		}
+
+		// 4. 逐调用统计 ToolCalls。
+		for j := range slot.msg.ToolCalls {
+			tc := slot.msg.ToolCalls[j]
+			attr := toolCallAttribution{metaTag: slot.defaultTag}
+			if j < len(slot.toolCallAttrs) {
+				attr = slot.toolCallAttrs[j]
+			}
+			totalTC, err := counter.CountTokens(ctx, model.Message{
+				Role:      slot.msg.Role,
+				ToolCalls: []model.ToolCall{tc},
+			})
+			if err != nil || totalTC <= 0 {
 				continue
 			}
-			segments = append(segments, model.ContextSegment{
-				Category:        sp.category,
-				Source:          sp.source,
-				Detail:          sp.detail,
-				EstimatedTokens: tokens,
-			})
+			argsStr := string(tc.Function.Arguments)
+			groups := groupTextSpansByTag(argsStr, attr.argSpans)
+			// 判断参数是否全部与 metaTag 一致（绝大多数情况）。
+			allMeta := true
+			for _, grp := range groups {
+				if grp.tag != attr.metaTag {
+					allMeta = false
+					break
+				}
+			}
+			if allMeta {
+				addSeg(attr.metaTag, totalTC)
+				continue
+			}
+			nonMetaTotal := 0
+			for _, grp := range groups {
+				if grp.tag == attr.metaTag {
+					continue
+				}
+				if dt, dErr := counter.CountTokens(ctx, model.Message{
+					Role:    slot.msg.Role,
+					Content: grp.text,
+				}); dErr == nil && dt > 0 {
+					if nonMetaTotal+dt > totalTC {
+						dt = totalTC - nonMetaTotal
+					}
+					if dt > 0 {
+						addSeg(grp.tag, dt)
+						nonMetaTotal += dt
+					}
+				}
+			}
+			if rem := totalTC - nonMetaTotal; rem > 0 {
+				addSeg(attr.metaTag, rem)
+			}
 		}
 	}
 	return segments
@@ -853,7 +1851,7 @@ func (c *Collector) FinalizeBeforeModel(
 
 	segments := countSlotSpans(ctx, counter, c.slots)
 
-	// 按优先级解析工具来源元数据并统计 req.Tools 的 JSON Schema Token 占用。
+	// 按确定性绑定优先级解析工具来源元数据并统计 req.Tools 的 JSON Schema Token 占用。
 	if len(req.Tools) > 0 {
 		segments = c.appendToolSegments(ctx, inv, counter, req.Tools, segments)
 	}
@@ -877,8 +1875,8 @@ func (c *Collector) FinalizeBeforeModel(
 }
 
 // FinalizeAfterModel 在收到模型响应后完成最终快照构建：
-// 1. 若 failover / hedge 上报了实际获胜候选模型与不可变请求快照，采用该候选模型的窗口上限与消息；
-// 2. 通过内容哈希指纹检测模型适配器内部是否触发了 EnableTokenTailoring 裁剪，并按留存槽位精确重建分段；
+// 1. 若 failover / hedge 上报了实际获胜候选模型与不可变消息快照，采用该候选模型的窗口上限与消息；
+// 2. 通过全字段 FNV-1a 内容指纹检测是否触发了 EnableTokenTailoring 裁剪，并按留存消息精确重建分段；
 // 3. 结合模型真实返回的 Usage.PromptTokens 执行对齐校准。
 func (c *Collector) FinalizeAfterModel(
 	ctx context.Context,
@@ -894,14 +1892,13 @@ func (c *Collector) FinalizeAfterModel(
 	usage := c.beforeSnap.Clone()
 	usage.Phase = model.ContextUsagePhaseAfterModel
 
-	// 若 failover/hedge 切换到了实际候选模型，无条件按实际候选模型重新解析 ModelName 与 ContextWindow
-	// （未知窗口的私有备用模型清空为 0，不继承失败主模型的旧窗口；Run 显式窗口仍保持最高优先级）。
+	// 若 failover / hedge 切换到了实际候选模型，按实际候选模型重新解析 ModelName 与 ContextWindow。
 	if c.actualModel != nil {
 		usage.ModelName = c.actualModel.Info().Name
 		usage.ContextWindow = resolveContextWindow(c.inv, c.actualModel)
 	}
 
-	// 优先使用不可变消息快照（actualMessages > observedMessages > req.Messages）。
+	// 优先使用已冻结的不可变消息快照（actualMessages > observedMessages > req.Messages）。
 	var effectiveMsgs []model.Message
 	switch {
 	case c.actualMessages != nil:
@@ -938,10 +1935,10 @@ func (c *Collector) IsFinalized() bool {
 	return c.finalized
 }
 
-// recomputeTailoredFromSlots 将裁剪后实际留存的消息与 beforeSlots 按 1 对 1 顺序匹配：
-// - 被裁掉的整条消息槽位（含其上附带的插件后缀、独立 skills_loaded 系统消息等）自动剔除；
-// - 留存的宿主消息槽位完整保留其上所有来源分段，绝不重复匹配其他轮次的相同后缀；
-// - 工具定义分段保持不变。
+// recomputeTailoredFromSlots 将裁剪后实际留存的消息与 beforeSlots 按全字段精确对齐：
+// - 优先剥离公共前缀（如保留 System）和公共后缀（如 HeadOut 保留末尾最新轮次），
+//   再在中间窗口按全字段（含 ToolCalls、参数、ReasoningContent 与 ContentParts 边界）LCS 精确匹配；
+// - 无法精确匹配的留存消息直接基于实际留存内容重建槽位计数，确保被裁掉轮次不影响最终统计。
 func (c *Collector) recomputeTailoredFromSlots(
 	ctx context.Context,
 	usage *model.ContextWindowUsage,
@@ -952,44 +1949,65 @@ func (c *Collector) recomputeTailoredFromSlots(
 		counter = model.NewSimpleTokenCounter()
 	}
 
-	usedSlot := make([]bool, len(c.beforeSlots))
+	survivingHashes := make([]uint64, len(surviving))
+	for i := range surviving {
+		survivingHashes[i] = computeMessageHash(&surviving[i])
+	}
+
+	before := c.beforeSlots
+	prefix := 0
+	for prefix < len(before) && prefix < len(surviving) &&
+		before[prefix].msgHash == survivingHashes[prefix] &&
+		messagesEqual(&before[prefix].msg, &surviving[prefix]) {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(before)-prefix && suffix < len(surviving)-prefix {
+		bi := len(before) - 1 - suffix
+		si := len(surviving) - 1 - suffix
+		if before[bi].msgHash != survivingHashes[si] || !messagesEqual(&before[bi].msg, &surviving[si]) {
+			break
+		}
+		suffix++
+	}
+
 	survivingSlots := make([]msgSlot, 0, len(surviving))
-	for _, m := range surviving {
-		matched := -1
-		for idx := range c.beforeSlots {
-			if usedSlot[idx] {
+	for i := 0; i < prefix; i++ {
+		survivingSlots = append(survivingSlots, before[i])
+	}
+
+	midBefore := before[prefix : len(before)-suffix]
+	midSurviving := surviving[prefix : len(surviving)-suffix]
+	midHashes := survivingHashes[prefix : len(survivingHashes)-suffix]
+	if len(midSurviving) > 0 {
+		anchors := findExactMessageAnchors(midBefore, midSurviving, midHashes)
+		anchorByA := make(map[int]int, len(anchors))
+		for _, anc := range anchors {
+			anchorByA[anc.a] = anc.b
+		}
+		for j := range midSurviving {
+			if bi, ok := anchorByA[j]; ok {
+				survivingSlots = append(survivingSlots, midBefore[bi])
 				continue
 			}
-			if msgMatchesSnapshot(m, c.beforeSlots[idx].snap) {
-				matched = idx
-				break
+			m := midSurviving[j]
+			tag := provenanceTag{
+				category: model.ContextCategoryConversation,
+				source:   "history",
+				detail:   "tailored",
 			}
+			if m.Role == model.RoleSystem {
+				tag = provenanceTag{
+					category: model.ContextCategorySystemPrompt,
+					source:   "system_message",
+				}
+			}
+			survivingSlots = append(survivingSlots, newSlotFromMessage(m, tag))
 		}
-		if matched >= 0 {
-			usedSlot[matched] = true
-			survivingSlots = append(survivingSlots, c.beforeSlots[matched])
-			continue
-		}
-		// 若自定义裁剪策略改写了单条消息正文，按留存消息兜底归因。
-		mc := m
-		cat := model.ContextCategoryConversation
-		src := "history"
-		detail := "tailored"
-		if m.Role == model.RoleSystem {
-			cat = model.ContextCategorySystemPrompt
-			src = "system_message"
-			detail = ""
-		}
-		survivingSlots = append(survivingSlots, msgSlot{
-			snap: snapshotOfMessage(m),
-			spans: []textSpan{{
-				category: cat,
-				source:   src,
-				detail:   detail,
-				role:     m.Role,
-				msg:      &mc,
-			}},
-		})
+	}
+
+	for i := len(before) - suffix; i < len(before); i++ {
+		survivingSlots = append(survivingSlots, before[i])
 	}
 
 	rebuilt := countSlotSpans(ctx, counter, survivingSlots)
@@ -1020,12 +2038,7 @@ func (c *Collector) appendToolSegments(
 	tools map[string]tool.Tool,
 	segments []model.ContextSegment,
 ) []model.ContextSegment {
-	var extResolver extensionToolMetadataResolver
-	if inv != nil && inv.Agent != nil {
-		if r, ok := inv.Agent.(extensionToolMetadataResolver); ok {
-			extResolver = r
-		}
-	}
+	selectedExtMeta := SelectedExtensionToolMetadata(inv)
 	var externalNames map[string]bool
 	if inv != nil {
 		externalNames = inv.RunOptions.ExternalToolNames
@@ -1050,19 +2063,18 @@ func (c *Collector) appendToolSegments(
 		if err != nil || tokens <= 0 {
 			continue
 		}
-		// 来源解析优先级（按工具实例安全匹配，避免同名冲突及动态 map panic）：
-		// 显式工具元数据 > 插件动态新增/替换 > 扩展注册实例 > 外部工具 > 默认 function_tools。
+		// 来源解析优先级（按工具选定与变更记录确定性查表，零反射递归比较）：
+		// 显式工具元数据 > 插件动态新增/替换 > 去重选定的扩展工具 > 外部工具 > 默认 function_tools。
 		meta := tool.MetadataOf(t)
 		if meta.Source == "" {
-			if dyn, ok := c.dynamicToolMeta[name]; ok && sameToolInstance(dyn.tool, t) {
-				meta = dyn.meta
-			} else if extResolver != nil {
-				if extMeta, ok := extResolver.ResolveExtensionToolMetadata(t); ok {
+			if dynMeta, ok := c.dynamicToolMeta[name]; ok {
+				meta = dynMeta
+			} else if !c.clearedToolOrigins[name] {
+				if extMeta, ok := selectedExtMeta[name]; ok {
 					meta = extMeta
+				} else if externalNames[name] {
+					meta = tool.ToolMetadata{Source: tool.SourceExternal}
 				}
-			}
-			if meta.Source == "" && externalNames[name] {
-				meta = tool.ToolMetadata{Source: tool.SourceExternal}
 			}
 		}
 		cat, src := classifyTool(meta)
@@ -1137,8 +2149,8 @@ func resolveContextWindow(inv *agent.Invocation, callModel model.Model) int {
 	return 0
 }
 
-// computeFingerprint 对消息序列计算 64 位 FNV-1a 内容指纹，用于精确检测任意长度/内容修改。
-func computeFingerprint(messages []model.Message) uint64 {
+// computeMessageHash 对单条消息的所有身份及可计数字段计算 64 位 FNV-1a 哈希。
+func computeMessageHash(m *model.Message) uint64 {
 	h := fnv.New64a()
 	var buf [8]byte
 	writeLen := func(n int) {
@@ -1151,33 +2163,106 @@ func computeFingerprint(messages []model.Message) uint64 {
 			_, _ = h.Write([]byte(s))
 		}
 	}
-	writeLen(len(messages))
-	for i := range messages {
-		m := &messages[i]
-		writeStr(string(m.Role))
-		writeStr(m.Content)
-		writeStr(m.ReasoningContent)
-		writeStr(m.ToolID)
-		writeStr(m.ToolName)
-		writeLen(len(m.ContentParts))
-		for j := range m.ContentParts {
-			p := &m.ContentParts[j]
-			writeStr(string(p.Type))
-			if p.Text != nil {
-				writeStr(*p.Text)
-			}
+	writeStr(string(m.Role))
+	writeStr(m.Content)
+	writeStr(m.ReasoningContent)
+	writeStr(m.ToolID)
+	writeStr(m.ToolName)
+	writeLen(len(m.ContentParts))
+	for j := range m.ContentParts {
+		p := &m.ContentParts[j]
+		writeStr(string(p.Type))
+		if p.Text != nil {
+			writeLen(1)
+			writeStr(*p.Text)
+		} else {
+			writeLen(0)
 		}
-		writeLen(len(m.ToolCalls))
-		for j := range m.ToolCalls {
-			tc := &m.ToolCalls[j]
-			writeStr(tc.ID)
-			writeStr(tc.Type)
-			writeStr(tc.Function.Name)
-			writeLen(len(tc.Function.Arguments))
-			if len(tc.Function.Arguments) > 0 {
-				_, _ = h.Write(tc.Function.Arguments)
-			}
+	}
+	writeLen(len(m.ToolCalls))
+	for j := range m.ToolCalls {
+		tc := &m.ToolCalls[j]
+		writeStr(tc.ID)
+		writeStr(tc.Type)
+		writeStr(tc.Function.Name)
+		writeStr(tc.Function.Description)
+		writeLen(len(tc.Function.Arguments))
+		if len(tc.Function.Arguments) > 0 {
+			_, _ = h.Write(tc.Function.Arguments)
 		}
 	}
 	return h.Sum64()
+}
+
+// computeFingerprint 对整条消息序列计算 64 位 FNV-1a 内容指纹，用于精确检测任意字段或长度的裁剪。
+func computeFingerprint(messages []model.Message) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(messages)))
+	_, _ = h.Write(buf[:])
+	for i := range messages {
+		mh := computeMessageHash(&messages[i])
+		binary.LittleEndian.PutUint64(buf[:], mh)
+		_, _ = h.Write(buf[:])
+	}
+	return h.Sum64()
+}
+
+// messagesEqual 严格比较两条消息在所有身份及计数相关字段上是否完全一致
+// （包含 ToolCalls、Arguments、ReasoningContent 及 ContentParts 边界）。
+func messagesEqual(a, b *model.Message) bool {
+	return a.Role == b.Role &&
+		a.Content == b.Content &&
+		a.ReasoningContent == b.ReasoningContent &&
+		a.ToolID == b.ToolID &&
+		a.ToolName == b.ToolName &&
+		contentPartsEqual(a.ContentParts, b.ContentParts) &&
+		toolCallsEqual(a.ToolCalls, b.ToolCalls)
+}
+
+func contentPartsEqual(a, b []model.ContentPart) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !contentPartEqual(&a[i], &b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func contentPartEqual(a, b *model.ContentPart) bool {
+	if a.Type != b.Type {
+		return false
+	}
+	if (a.Text == nil) != (b.Text == nil) {
+		return false
+	}
+	if a.Text != nil && *a.Text != *b.Text {
+		return false
+	}
+	return (a.Image == nil) == (b.Image == nil) &&
+		(a.Audio == nil) == (b.Audio == nil) &&
+		(a.File == nil) == (b.File == nil)
+}
+
+func toolCallsEqual(a, b []model.ToolCall) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !toolCallEqual(&a[i], &b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func toolCallEqual(a, b *model.ToolCall) bool {
+	return a.ID == b.ID &&
+		a.Type == b.Type &&
+		a.Function.Name == b.Function.Name &&
+		a.Function.Description == b.Function.Description &&
+		string(a.Function.Arguments) == string(b.Function.Arguments)
 }

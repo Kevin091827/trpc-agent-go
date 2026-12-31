@@ -88,43 +88,75 @@ func (m *failoverModel) GenerateContentIter(
 	if request == nil {
 		return nil, errors.New("request cannot be nil")
 	}
-	initialAttempt, err := m.prepareAttempt(ctx, request, 0, nil)
+	var tracker *actualCallTracker
+	if model.HasActualCallReporter(ctx) {
+		tracker = &actualCallTracker{}
+	}
+	initialAttempt, err := m.prepareAttempt(ctx, request, 0, nil, tracker)
 	if err != nil {
 		return nil, err
 	}
+	if tracker == nil {
+		return func(yield func(*model.Response) bool) {
+			m.runAttempts(ctx, request, initialAttempt, nil, yield)
+		}, nil
+	}
 	return func(yield func(*model.Response) bool) {
-		m.runAttempts(ctx, request, initialAttempt, yield)
+		m.runAttempts(ctx, request, initialAttempt, tracker, yield)
 	}, nil
 }
 
+type actualCallTracker struct {
+	current *actualCallCapture
+}
+
+type actualCallCapture struct {
+	mu           sync.Mutex
+	candidateReq *model.Request
+	model        model.Model
+	req          *model.Request
+}
+
+func freezeActualRequest(req *model.Request) *model.Request {
+	if req == nil {
+		return nil
+	}
+	return &model.Request{
+		Messages: model.CloneMessagesSnapshot(req.Messages),
+	}
+}
+
+// capture 在嵌套包装模型上报获胜候选时立即冻结请求快照，避免后续 defer 恢复引发竞态。
+func (c *actualCallCapture) capture(m model.Model, req *model.Request) {
+	if c == nil || m == nil {
+		return
+	}
+	frozen := freezeActualRequest(req)
+	c.mu.Lock()
+	if c.model == nil {
+		c.model = m
+		c.req = frozen
+	}
+	c.mu.Unlock()
+}
+
+// resolveAndFreeze 在候选 yield 回调内返回已捕获或即时冻结的获胜候选模型与消息快照。
+func (c *actualCallCapture) resolveAndFreeze(fallbackModel model.Model) (model.Model, *model.Request) {
+	c.mu.Lock()
+	m, req := c.model, c.req
+	c.mu.Unlock()
+	if m != nil {
+		return m, req
+	}
+	return fallbackModel, freezeActualRequest(c.candidateReq)
+}
+
 type attempt struct {
-	index        int
-	candidate    model.Model
-	request      *model.Request
-	seq          model.Seq[*model.Response]
-	failures     []failureRecord
-	cancel       context.CancelFunc
-	actualMu     sync.Mutex
-	actualModel  model.Model
-	actualReq    *model.Request
-}
-
-func (a *attempt) captureActualCall(m model.Model, req *model.Request) {
-	a.actualMu.Lock()
-	if a.actualModel == nil {
-		a.actualModel = m
-		a.actualReq = req
-	}
-	a.actualMu.Unlock()
-}
-
-func (a *attempt) winningCall() (model.Model, *model.Request) {
-	a.actualMu.Lock()
-	defer a.actualMu.Unlock()
-	if a.actualModel != nil {
-		return a.actualModel, a.actualReq
-	}
-	return a.candidate, a.request
+	index     int
+	candidate model.Model
+	seq       model.Seq[*model.Response]
+	failures  []failureRecord
+	cancel    context.CancelFunc
 }
 
 func (m *failoverModel) prepareAttempt(
@@ -132,6 +164,7 @@ func (m *failoverModel) prepareAttempt(
 	request *model.Request,
 	startIndex int,
 	failures []failureRecord,
+	tracker *actualCallTracker,
 ) (*attempt, error) {
 	currentFailures := append([]failureRecord(nil), failures...)
 	for i := startIndex; i < len(m.candidates); i++ {
@@ -140,18 +173,24 @@ func (m *failoverModel) prepareAttempt(
 			return nil, err
 		}
 		attemptCtx, cancel := context.WithCancel(ctx)
-		att := &attempt{
-			index:     i,
-			candidate: m.candidates[i],
-			request:   candidateRequest,
-			failures:  currentFailures,
-			cancel:    cancel,
+		// 仅在上游开启上下文用量统计时注入隔离回调，关闭态保持零额外分配与零结构体膨胀。
+		var actual *actualCallCapture
+		if tracker != nil {
+			actual = &actualCallCapture{candidateReq: candidateRequest}
+			attemptCtx = model.WithActualCallReporter(attemptCtx, actual.capture)
 		}
-		attemptCtx = model.WithActualCallReporter(attemptCtx, att.captureActualCall)
 		seq, err := sequenceForCandidate(attemptCtx, m.candidates[i], candidateRequest)
 		if err == nil {
-			att.seq = seq
-			return att, nil
+			if tracker != nil {
+				tracker.current = actual
+			}
+			return &attempt{
+				index:     i,
+				candidate: m.candidates[i],
+				seq:       seq,
+				failures:  currentFailures,
+				cancel:    cancel,
+			}, nil
 		}
 		cancel()
 		currentFailures = appendFailure(
@@ -168,6 +207,7 @@ func (m *failoverModel) runAttempts(
 	ctx context.Context,
 	request *model.Request,
 	initialAttempt *attempt,
+	tracker *actualCallTracker,
 	yield func(*model.Response) bool,
 ) {
 	currentAttempt := initialAttempt
@@ -184,8 +224,12 @@ func (m *failoverModel) runAttempts(
 			}
 			if !hasFailoverResponseError(cloned) {
 				seenFirstNonErrorChunk = true
-				winnerModel, winnerReq := currentAttempt.winningCall()
-				model.ReportActualCall(ctx, winnerModel, winnerReq)
+				if tracker != nil && tracker.current != nil {
+					winnerModel, winnerReq := tracker.current.resolveAndFreeze(
+						currentAttempt.candidate,
+					)
+					model.ReportActualCall(ctx, winnerModel, winnerReq)
+				}
 				return yield(cloned)
 			}
 			failures := appendFailure(
@@ -206,6 +250,7 @@ func (m *failoverModel) runAttempts(
 				request,
 				currentAttempt.index+1,
 				failures,
+				tracker,
 			)
 			if err != nil {
 				yield(buildFailureResponse(failuresFromError(err, failures)))

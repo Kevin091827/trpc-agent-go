@@ -31,32 +31,75 @@ type hedgeModel struct {
 	launchOffsets []time.Duration
 }
 
+type actualCallCapture struct {
+	mu           sync.Mutex
+	candidateReq *model.Request
+	model        model.Model
+	req          *model.Request
+}
+
+type actualCallTracker struct {
+	captures []*actualCallCapture
+}
+
+func freezeActualRequest(req *model.Request) *model.Request {
+	if req == nil {
+		return nil
+	}
+	return &model.Request{
+		Messages: model.CloneMessagesSnapshot(req.Messages),
+	}
+}
+
+// capture 在嵌套包装模型上报获胜候选时立即冻结不可变消息快照。
+func (c *actualCallCapture) capture(m model.Model, req *model.Request) {
+	if c == nil || m == nil {
+		return
+	}
+	frozen := freezeActualRequest(req)
+	c.mu.Lock()
+	if c.model == nil {
+		c.model = m
+		c.req = frozen
+	}
+	c.mu.Unlock()
+}
+
+// freezeIfUnset 在候选协程首次产生有效响应的 yield 内同步冻结请求快照，
+// 保证在候选迭代器的 defer 恢复请求之前且在跨协程发送事件之前完成读取。
+func (c *actualCallCapture) freezeIfUnset(fallbackModel model.Model) {
+	if c == nil || fallbackModel == nil {
+		return
+	}
+	c.mu.Lock()
+	alreadySet := c.model != nil
+	c.mu.Unlock()
+	if alreadySet {
+		return
+	}
+	frozen := freezeActualRequest(c.candidateReq)
+	c.mu.Lock()
+	if c.model == nil {
+		c.model = fallbackModel
+		c.req = frozen
+	}
+	c.mu.Unlock()
+}
+
+// get 在协调协程中读取已冻结的不可变候选模型与消息快照，不触碰可变原始请求。
+func (c *actualCallCapture) get() (model.Model, *model.Request) {
+	if c == nil {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.model, c.req
+}
+
 type attempt struct {
-	index       int
-	candidate   model.Model
-	request     *model.Request
-	cancel      context.CancelFunc
-	actualMu    sync.Mutex
-	actualModel model.Model
-	actualReq   *model.Request
-}
-
-func (a *attempt) captureActualCall(m model.Model, req *model.Request) {
-	a.actualMu.Lock()
-	if a.actualModel == nil {
-		a.actualModel = m
-		a.actualReq = req
-	}
-	a.actualMu.Unlock()
-}
-
-func (a *attempt) winningCall() (model.Model, *model.Request) {
-	a.actualMu.Lock()
-	defer a.actualMu.Unlock()
-	if a.actualModel != nil {
-		return a.actualModel, a.actualReq
-	}
-	return a.candidate, a.request
+	index     int
+	candidate model.Model
+	cancel    context.CancelFunc
 }
 
 type attemptEvent struct {
@@ -81,6 +124,7 @@ type hedgeRun struct {
 	winnerIndex     int
 	launchTimer     *time.Timer
 	launchTimerChan <-chan time.Time
+	tracker         *actualCallTracker
 }
 
 // New creates a hedge model wrapper.
@@ -199,6 +243,12 @@ func newHedgeRun(
 	yield func(*model.Response) bool,
 ) *hedgeRun {
 	runCtx, cancel := context.WithCancel(ctx)
+	var tracker *actualCallTracker
+	if model.HasActualCallReporter(ctx) {
+		tracker = &actualCallTracker{
+			captures: make([]*actualCallCapture, len(hedge.candidates)),
+		}
+	}
 	return &hedgeRun{
 		hedge:       hedge,
 		request:     request,
@@ -210,6 +260,7 @@ func newHedgeRun(
 		eventChan:   make(chan attemptEvent, len(hedge.candidates)),
 		start:       time.Now(),
 		winnerIndex: -1,
+		tracker:     tracker,
 	}
 }
 
@@ -283,9 +334,12 @@ func (r *hedgeRun) handleEvent(event attemptEvent) bool {
 				return false
 			}
 			r.winnerIndex = event.index
-			if winner := r.attempts[event.index]; winner != nil {
-				winnerModel, winnerReq := winner.winningCall()
-				model.ReportActualCall(r.ctx, winnerModel, winnerReq)
+			if r.tracker != nil && event.index >= 0 && event.index < len(r.tracker.captures) {
+				if cap := r.tracker.captures[event.index]; cap != nil {
+					if winnerModel, winnerReq := cap.get(); winnerModel != nil {
+						model.ReportActualCall(r.ctx, winnerModel, winnerReq)
+					}
+				}
 			}
 			r.cancelLosers(event.index)
 			r.stopLaunchTimer()
@@ -352,13 +406,12 @@ func (r *hedgeRun) launchAttempt(index int) {
 		return
 	}
 	attemptCtx, attemptCancel := context.WithCancel(r.ctx)
-	activeAttempt := &attempt{
-		index:     index,
-		candidate: candidate,
-		request:   candidateRequest,
-		cancel:    attemptCancel,
+	// 仅在上游开启上下文用量统计时注入隔离回调，关闭态保持零额外分配与零结构体膨胀。
+	var capture *actualCallCapture
+	if r.tracker != nil {
+		capture = &actualCallCapture{candidateReq: candidateRequest}
+		attemptCtx = model.WithActualCallReporter(attemptCtx, capture.capture)
 	}
-	attemptCtx = model.WithActualCallReporter(attemptCtx, activeAttempt.captureActualCall)
 	seq, err := sequenceForCandidate(
 		attemptCtx,
 		candidate,
@@ -374,9 +427,17 @@ func (r *hedgeRun) launchAttempt(index int) {
 		)
 		return
 	}
+	activeAttempt := &attempt{
+		index:     index,
+		candidate: candidate,
+		cancel:    attemptCancel,
+	}
 	r.attempts[index] = activeAttempt
+	if r.tracker != nil {
+		r.tracker.captures[index] = capture
+	}
 	r.activeCount++
-	go runAttempt(attemptCtx, activeAttempt, seq, r.eventChan)
+	go runAttempt(attemptCtx, activeAttempt, capture, seq, r.eventChan)
 }
 
 func (r *hedgeRun) updateLaunchTimer(now time.Time) {
@@ -418,6 +479,7 @@ func (r *hedgeRun) cancelLosers(winner int) {
 func runAttempt(
 	ctx context.Context,
 	activeAttempt *attempt,
+	capture *actualCallCapture,
 	seq model.Seq[*model.Response],
 	eventChan chan<- attemptEvent,
 ) {
@@ -429,6 +491,10 @@ func runAttempt(
 		}
 		cloned := resp.Clone()
 		if isWinningResponse(cloned) {
+			if !sawMeaningful && capture != nil {
+				// 在候选协程的 yield 内部（早于迭代器 defer 恢复及事件发送）冻结不可变请求快照。
+				capture.freezeIfUnset(activeAttempt.candidate)
+			}
 			sawMeaningful = true
 		}
 		if !sendAttemptEvent(ctx, eventChan, attemptEvent{

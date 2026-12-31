@@ -200,7 +200,8 @@ func TestCollector_RecordPluginDelta_ExactAppendPrependMiddleUTF8(t *testing.T) 
 
 	usage := collector.FinalizeBeforeModel(ctx, inv, &fakeModel{name: "m", contextWindow: 8192}, req)
 	require.NotNil(t, usage)
-	require.Equal(t, []string{"original prompt", "XYZ", "中文安全规则", "HEAD_RULE", "中间插入"}, counter.recorded)
+	require.Equal(t, []string{"HEAD_RULE\n\n", "original prompt", "中间插入 ", "\n\nXYZ", "\n\n中文安全规则"}, counter.recorded)
+	require.Equal(t, len([]rune(req.Messages[0].Content)), usage.EstimatedTotal)
 }
 
 // R3 回归测试：未裁剪路径下，Skill 正文注入工具结果后不再对初始历史重复扣减。
@@ -292,8 +293,8 @@ func TestCollector_TailoringRecompute_EqualLengthAndDroppedSources(t *testing.T)
 
 	// skill-1 应被移除，仅剩 skill-2。
 	require.Equal(t, len([]rune(skill2Body)), after.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
-	// 留存的 conversation 分段精确等于 userSummary(22) + u1(2) + ok2(3) = 27（不含合并分隔符）。
-	expectedConv := len([]rune(userSummary)) + len([]rune("u1")) + len([]rune("ok2"))
+	// 留存的 conversation 分段精确等于 userSummary+"\n\nu1" + ok2 = 29（与实际输入完全一致，不丢失分隔符）。
+	expectedConv := len([]rune(userSummary+"\n\nu1")) + len([]rune("ok2"))
 	require.Equal(t, expectedConv, after.Categories[model.ContextCategoryConversation].EstimatedTokens)
 
 	// 场景 B：等长内容替换（消息数、字节数、首尾角色完全一致）仍能触发 Tailored=true。

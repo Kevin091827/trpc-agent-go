@@ -913,13 +913,20 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 	}
 
 	// 开启上下文用量统计时，对尚未携带真实 PromptTokens 的非分片响应暂存 1 帧，
-	// 以便后续尾帧携带真实 Usage 时优先采纳并统一附加到最终事件。
+	// 以便后续尾帧携带真实 Usage 时优先采纳并统一附加到最终事件；
+	// 同时在收到首个有效分片（含 partial-only 流）当下一次性冻结请求消息快照，
+	// 防止自定义 IterModel 在流结束后通过 defer 恢复 req.Messages 导致裁剪检测失效。
 	var pendingNonPartial *model.Response
 	var lateUsageResp *model.Response
+	capturedObserved := false
 
 	responseSeq(func(response *model.Response) bool {
 		if response == nil || collector.IsFinalized() {
 			return emitOneResponse(response, nil)
+		}
+		if !capturedObserved && response.Error == nil {
+			capturedObserved = true
+			collector.CaptureObservedMessages(llmRequest.Messages)
 		}
 		if response.IsPartial {
 			if pendingNonPartial != nil {
@@ -952,9 +959,7 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 			}
 			return emitOneResponse(response, finalized)
 		}
-		// 当前非分片响应暂未携带真实 PromptTokens：暂存为候选最终帧，同时即时捕获当前请求消息快照
-		// （防止自定义 IterModel 在流结束后 defer 恢复 req.Messages 导致裁剪检测失效）。
-		collector.CaptureObservedMessages(llmRequest.Messages)
+		// 当前非分片响应暂未携带真实 PromptTokens：暂存为候选最终帧。
 		if pendingNonPartial != nil {
 			prev := pendingNonPartial
 			pendingNonPartial = response

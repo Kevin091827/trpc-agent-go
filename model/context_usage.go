@@ -246,13 +246,23 @@ func applyProportionalCalibration(segments []ContextSegment, targetTotal, estima
 
 type actualCallReporterKey struct{}
 
-// WithActualCallReporter 在 ctx 中挂载回调，供 failover 等包装模型在候选模型实际成功响应时
-// 上报该候选模型及其实际发送的请求快照（避免并发改写调用方原始 Request）。
+// WithActualCallReporter 在 ctx 中挂载回调，供 failover / hedge 等包装模型在候选模型实际成功响应时
+// 上报该候选模型及其不可变请求快照（避免并发改写调用方原始 Request）。
 func WithActualCallReporter(ctx context.Context, report func(Model, *Request)) context.Context {
 	if ctx == nil || report == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, actualCallReporterKey{}, report)
+}
+
+// HasActualCallReporter 返回 ctx 中是否已挂载上游实际调用上报回调。
+// 包装模型据此在未开启上下文用量统计时跳过隔离回调与快照分配，保持关闭态零额外开销。
+func HasActualCallReporter(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	report, ok := ctx.Value(actualCallReporterKey{}).(func(Model, *Request))
+	return ok && report != nil
 }
 
 // ReportActualCall 由包装模型在选定实际响应的候选模型后调用。
@@ -263,4 +273,41 @@ func ReportActualCall(ctx context.Context, m Model, req *Request) {
 	if report, ok := ctx.Value(actualCallReporterKey{}).(func(Model, *Request)); ok && report != nil {
 		report(m, req)
 	}
+}
+
+// CloneMessagesSnapshot 返回消息切片的不可变深拷贝（包含 ContentParts 文本指针与 ToolCalls 参数切片），
+// 供包装模型在候选协程内冻结请求快照，避免跨协程读取或 defer 恢复请求时产生数据竞争。
+func CloneMessagesSnapshot(src []Message) []Message {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return []Message{}
+	}
+	dst := make([]Message, len(src))
+	for i := range src {
+		dst[i] = src[i]
+		if len(src[i].ContentParts) > 0 {
+			parts := make([]ContentPart, len(src[i].ContentParts))
+			for j := range src[i].ContentParts {
+				parts[j] = src[i].ContentParts[j]
+				if src[i].ContentParts[j].Text != nil {
+					t := *src[i].ContentParts[j].Text
+					parts[j].Text = &t
+				}
+			}
+			dst[i].ContentParts = parts
+		}
+		if len(src[i].ToolCalls) > 0 {
+			tcs := make([]ToolCall, len(src[i].ToolCalls))
+			for j := range src[i].ToolCalls {
+				tcs[j] = src[i].ToolCalls[j]
+				if len(src[i].ToolCalls[j].Function.Arguments) > 0 {
+					tcs[j].Function.Arguments = append([]byte(nil), src[i].ToolCalls[j].Function.Arguments...)
+				}
+			}
+			dst[i].ToolCalls = tcs
+		}
+	}
+	return dst
 }

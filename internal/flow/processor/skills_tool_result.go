@@ -237,18 +237,26 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		}
 		msg.Content = out
 		materialized[skillName] = struct{}{}
-		if collector != nil && len(out) > len(origContent) {
-			added := strings.TrimPrefix(out, origContent)
-			if added == out && len(origContent) < len(out) {
-				added = out[len(origContent):]
+		if collector != nil && out != "" {
+			origBase := strings.TrimSpace(origContent)
+			// 区分整体替换短结果（如 "loaded: <name>"）与保留原前缀的追加模式，避免错扣前缀字节。
+			if origBase == "" || isLoadedToolStub(origBase, skillName) || !strings.HasPrefix(out, origBase) {
+				collector.RecordToolResultReplacement(
+					model.ContextCategorySkillsMCPPlugin,
+					"skills_loaded",
+					skillName,
+					msg.ToolID,
+					out,
+				)
+			} else if added := out[len(origBase):]; added != "" {
+				collector.RecordToolResultInjection(
+					model.ContextCategorySkillsMCPPlugin,
+					"skills_loaded",
+					skillName,
+					msg.ToolID,
+					added,
+				)
 			}
-			collector.RecordToolResultInjection(
-				model.ContextCategorySkillsMCPPlugin,
-				"skills_loaded",
-				skillName,
-				msg.ToolID,
-				added,
-			)
 		}
 	}
 

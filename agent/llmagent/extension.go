@@ -98,8 +98,19 @@ func applyExtensionContributions(options *Options, contrib *extension.Contributi
 // collected by each surface builder (user tools first, then
 // framework, then extensions).
 func appendExtensionTools(allTools []tool.Tool, options *Options) []tool.Tool {
+	out, _ := appendExtensionToolsWithOrigins(allTools, options, false)
+	return out
+}
+
+// appendExtensionToolsWithOrigins 在按名称去重（先到先得）追加扩展工具时同步绑定最终胜出的扩展工具来源，
+// 避免后续在统计阶段通过反射递归比较工具对象内部状态。collectOrigins 为 false 时保持零额外分配。
+func appendExtensionToolsWithOrigins(
+	allTools []tool.Tool,
+	options *Options,
+	collectOrigins bool,
+) ([]tool.Tool, map[string]tool.ToolMetadata) {
 	if options == nil || len(options.extensionContributedTools) == 0 {
-		return allTools
+		return allTools, nil
 	}
 	taken := make(map[string]struct{}, len(allTools)+len(options.extensionContributedTools))
 	for _, t := range allTools {
@@ -108,7 +119,8 @@ func appendExtensionTools(allTools []tool.Tool, options *Options) []tool.Tool {
 		}
 		taken[t.Declaration().Name] = struct{}{}
 	}
-	for _, t := range options.extensionContributedTools {
+	var selectedOrigins map[string]tool.ToolMetadata
+	for i, t := range options.extensionContributedTools {
 		if t == nil || t.Declaration() == nil {
 			continue
 		}
@@ -118,8 +130,14 @@ func appendExtensionTools(allTools []tool.Tool, options *Options) []tool.Tool {
 		}
 		taken[name] = struct{}{}
 		allTools = append(allTools, t)
+		if collectOrigins && i < len(options.extensionToolOrigins) {
+			if selectedOrigins == nil {
+				selectedOrigins = make(map[string]tool.ToolMetadata, len(options.extensionContributedTools))
+			}
+			selectedOrigins[name] = options.extensionToolOrigins[i].Metadata
+		}
 	}
-	return allTools
+	return allTools, selectedOrigins
 }
 
 // mergeAgentCallbacks merges b on top of a, returning a fresh
