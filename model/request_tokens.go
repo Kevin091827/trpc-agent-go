@@ -19,20 +19,23 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
 
-// RequestTokenEstimate breaks down the estimated input tokens of a request.
+// RequestTokenEstimate breaks down the estimated input tokens of a [Request].
 type RequestTokenEstimate struct {
 	// MessageTokens includes tool calls and tool results in the history.
 	MessageTokens int
-	// ToolTokens covers the tool declarations available for this call.
-	ToolTokens int
+	// ToolDeclarationTokens estimates the token cost of Request.Tools, including schemas.
+	ToolDeclarationTokens int
 }
 
 // TotalTokens returns the combined estimate for messages and tool declarations.
 func (e RequestTokenEstimate) TotalTokens() int {
-	return e.MessageTokens + e.ToolTokens
+	return e.MessageTokens + e.ToolDeclarationTokens
 }
 
-// EstimateRequestTokens estimates req.Messages and req.Tools as supplied.
+// EstimateRequestTokens returns a [RequestTokenEstimate] for the messages and
+// tool declarations in req. A BeforeModel callback can pass the Request
+// field of [BeforeModelArgs] directly.
+//
 // It uses counter.CountTokensRange for messages and counts each tool
 // declaration as a JSON system message in tool key order. A nil counter
 // selects NewSimpleTokenCounter. Nil tools and nil declarations are skipped.
@@ -59,15 +62,19 @@ func EstimateRequestTokens(ctx context.Context, counter TokenCounter, req *Reque
 		}
 		estimate.MessageTokens = tokens
 	}
-	tokens, err := estimateToolTokens(ctx, counter, req.Tools)
+	tokens, err := estimateToolDeclarationTokens(ctx, counter, req.Tools)
 	if err != nil {
 		return RequestTokenEstimate{}, err
 	}
-	estimate.ToolTokens = tokens
+	estimate.ToolDeclarationTokens = tokens
 	return estimate, nil
 }
 
-func estimateToolTokens(ctx context.Context, counter TokenCounter, tools map[string]tool.Tool) (int, error) {
+func estimateToolDeclarationTokens(
+	ctx context.Context,
+	counter TokenCounter,
+	tools map[string]tool.Tool,
+) (int, error) {
 	// Sort keys before resolving potentially dynamic declarations.
 	names := make([]string, 0, len(tools))
 	for name := range tools {

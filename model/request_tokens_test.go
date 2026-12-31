@@ -43,7 +43,7 @@ func ExampleEstimateRequestTokens() {
 		fmt.Println(err)
 		return
 	}
-	fmt.Println(estimate.MessageTokens, estimate.ToolTokens, estimate.TotalTokens())
+	fmt.Println(estimate.MessageTokens, estimate.ToolDeclarationTokens, estimate.TotalTokens())
 	// Output: 2 18 20
 }
 
@@ -81,7 +81,7 @@ func TestEstimateRequestTokens(t *testing.T) {
 		require.NoError(t, err)
 		tools += utf8.RuneCount(raw)
 	}
-	require.Equal(t, tools, got.ToolTokens)
+	require.Equal(t, tools, got.ToolDeclarationTokens)
 	require.Equal(t, messages+tools, got.TotalTokens())
 }
 
@@ -103,7 +103,7 @@ func TestEstimateRequestTokensDefaults(t *testing.T) {
 	got, err = EstimateRequestTokens(ctx, nil, req)
 	require.NoError(t, err)
 	require.Zero(t, got.MessageTokens)
-	require.Positive(t, got.ToolTokens)
+	require.Positive(t, got.ToolDeclarationTokens)
 }
 
 func TestEstimateRequestTokensErrors(t *testing.T) {
