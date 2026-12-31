@@ -261,18 +261,33 @@ func New(name string, opts ...Option) *LLMAgent {
 }
 
 // ResolveExtensionToolMetadata 按工具实例精确查找扩展注册的来源元数据（避免同名用户工具误归类）。
+// 使用 reflect.Value.Comparable() 防止包含动态 map/slice 的 any 字段在接口判等时触发 panic。
 func (a *LLMAgent) ResolveExtensionToolMetadata(target tool.Tool) (tool.ToolMetadata, bool) {
 	if a == nil || target == nil || len(a.option.extensionToolOrigins) == 0 {
 		return tool.ToolMetadata{}, false
 	}
 	targetVal := reflect.ValueOf(target)
-	targetComparable := targetVal.IsValid() && targetVal.Type().Comparable()
 	for _, origin := range a.option.extensionToolOrigins {
 		if origin.Tool == nil {
 			continue
 		}
 		originVal := reflect.ValueOf(origin.Tool)
-		if targetComparable && originVal.IsValid() && originVal.Type().Comparable() && origin.Tool == target {
+		if !targetVal.IsValid() || !originVal.IsValid() || targetVal.Type() != originVal.Type() {
+			continue
+		}
+		if targetVal.Kind() == reflect.Pointer {
+			if targetVal.Pointer() == originVal.Pointer() {
+				return origin.Metadata, true
+			}
+			continue
+		}
+		if targetVal.Comparable() && originVal.Comparable() {
+			if targetVal.Equal(originVal) {
+				return origin.Metadata, true
+			}
+			continue
+		}
+		if reflect.DeepEqual(origin.Tool, target) {
 			return origin.Metadata, true
 		}
 	}

@@ -952,7 +952,9 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 			}
 			return emitOneResponse(response, finalized)
 		}
-		// 当前非分片响应暂未携带真实 PromptTokens：暂存为候选最终帧，等待可能到来的真实 Usage 尾帧。
+		// 当前非分片响应暂未携带真实 PromptTokens：暂存为候选最终帧，同时即时捕获当前请求消息快照
+		// （防止自定义 IterModel 在流结束后 defer 恢复 req.Messages 导致裁剪检测失效）。
+		collector.CaptureObservedMessages(llmRequest.Messages)
 		if pendingNonPartial != nil {
 			prev := pendingNonPartial
 			pendingNonPartial = response

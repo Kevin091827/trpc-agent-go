@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -97,12 +98,33 @@ func (m *failoverModel) GenerateContentIter(
 }
 
 type attempt struct {
-	index     int
-	candidate model.Model
-	request   *model.Request
-	seq       model.Seq[*model.Response]
-	failures  []failureRecord
-	cancel    context.CancelFunc
+	index        int
+	candidate    model.Model
+	request      *model.Request
+	seq          model.Seq[*model.Response]
+	failures     []failureRecord
+	cancel       context.CancelFunc
+	actualMu     sync.Mutex
+	actualModel  model.Model
+	actualReq    *model.Request
+}
+
+func (a *attempt) captureActualCall(m model.Model, req *model.Request) {
+	a.actualMu.Lock()
+	if a.actualModel == nil {
+		a.actualModel = m
+		a.actualReq = req
+	}
+	a.actualMu.Unlock()
+}
+
+func (a *attempt) winningCall() (model.Model, *model.Request) {
+	a.actualMu.Lock()
+	defer a.actualMu.Unlock()
+	if a.actualModel != nil {
+		return a.actualModel, a.actualReq
+	}
+	return a.candidate, a.request
 }
 
 func (m *failoverModel) prepareAttempt(
@@ -118,16 +140,18 @@ func (m *failoverModel) prepareAttempt(
 			return nil, err
 		}
 		attemptCtx, cancel := context.WithCancel(ctx)
+		att := &attempt{
+			index:     i,
+			candidate: m.candidates[i],
+			request:   candidateRequest,
+			failures:  currentFailures,
+			cancel:    cancel,
+		}
+		attemptCtx = model.WithActualCallReporter(attemptCtx, att.captureActualCall)
 		seq, err := sequenceForCandidate(attemptCtx, m.candidates[i], candidateRequest)
 		if err == nil {
-			return &attempt{
-				index:     i,
-				candidate: m.candidates[i],
-				request:   candidateRequest,
-				seq:       seq,
-				failures:  currentFailures,
-				cancel:    cancel,
-			}, nil
+			att.seq = seq
+			return att, nil
 		}
 		cancel()
 		currentFailures = appendFailure(
@@ -160,7 +184,8 @@ func (m *failoverModel) runAttempts(
 			}
 			if !hasFailoverResponseError(cloned) {
 				seenFirstNonErrorChunk = true
-				model.ReportActualCall(ctx, currentAttempt.candidate, currentAttempt.request)
+				winnerModel, winnerReq := currentAttempt.winningCall()
+				model.ReportActualCall(ctx, winnerModel, winnerReq)
 				return yield(cloned)
 			}
 			failures := appendFailure(

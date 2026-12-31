@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
@@ -31,9 +32,31 @@ type hedgeModel struct {
 }
 
 type attempt struct {
-	index     int
-	candidate model.Model
-	cancel    context.CancelFunc
+	index       int
+	candidate   model.Model
+	request     *model.Request
+	cancel      context.CancelFunc
+	actualMu    sync.Mutex
+	actualModel model.Model
+	actualReq   *model.Request
+}
+
+func (a *attempt) captureActualCall(m model.Model, req *model.Request) {
+	a.actualMu.Lock()
+	if a.actualModel == nil {
+		a.actualModel = m
+		a.actualReq = req
+	}
+	a.actualMu.Unlock()
+}
+
+func (a *attempt) winningCall() (model.Model, *model.Request) {
+	a.actualMu.Lock()
+	defer a.actualMu.Unlock()
+	if a.actualModel != nil {
+		return a.actualModel, a.actualReq
+	}
+	return a.candidate, a.request
 }
 
 type attemptEvent struct {
@@ -260,6 +283,10 @@ func (r *hedgeRun) handleEvent(event attemptEvent) bool {
 				return false
 			}
 			r.winnerIndex = event.index
+			if winner := r.attempts[event.index]; winner != nil {
+				winnerModel, winnerReq := winner.winningCall()
+				model.ReportActualCall(r.ctx, winnerModel, winnerReq)
+			}
 			r.cancelLosers(event.index)
 			r.stopLaunchTimer()
 			if r.yield(event.response) {
@@ -325,6 +352,13 @@ func (r *hedgeRun) launchAttempt(index int) {
 		return
 	}
 	attemptCtx, attemptCancel := context.WithCancel(r.ctx)
+	activeAttempt := &attempt{
+		index:     index,
+		candidate: candidate,
+		request:   candidateRequest,
+		cancel:    attemptCancel,
+	}
+	attemptCtx = model.WithActualCallReporter(attemptCtx, activeAttempt.captureActualCall)
 	seq, err := sequenceForCandidate(
 		attemptCtx,
 		candidate,
@@ -339,11 +373,6 @@ func (r *hedgeRun) launchAttempt(index int) {
 			"",
 		)
 		return
-	}
-	activeAttempt := &attempt{
-		index:     index,
-		candidate: candidate,
-		cancel:    attemptCancel,
 	}
 	r.attempts[index] = activeAttempt
 	r.activeCount++
