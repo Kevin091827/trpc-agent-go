@@ -51,6 +51,8 @@ const (
 	ObjectTypeChatCompletionChunk = "chat.completion.chunk"
 	// ObjectTypeChatCompletion is the object type for chat completion events.
 	ObjectTypeChatCompletion = "chat.completion"
+	// ObjectTypeContextUsage 用于在仅有分片响应且流结束时发出独立的上下文用量诊断事件。
+	ObjectTypeContextUsage = "context.usage"
 )
 
 // Choice represents a single completion choice.

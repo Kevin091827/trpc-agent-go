@@ -622,3 +622,145 @@ func TestContextUsageTracking_FallbackAttachesEventExtension(t *testing.T) {
 	require.Len(t, extUsages, 1)
 	require.Equal(t, callbackUsages[0].UsedTokens, extUsages[0].UsedTokens)
 }
+
+type answerThenPartialUsageModel struct{}
+
+func (m *answerThenPartialUsageModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 2)
+	// 先发非分片完整回答（无 Usage），再发分片 Usage 尾帧（覆盖 G2）。
+	ch <- &model.Response{
+		ID:     "answer-id",
+		Object: model.ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []model.Choice{{
+			Index:   0,
+			Message: model.NewAssistantMessage("answer body"),
+		}},
+	}
+	ch <- &model.Response{
+		ID:        "usage-id",
+		Object:    model.ObjectTypeChatCompletionChunk,
+		IsPartial: true,
+		Usage:     &model.Usage{PromptTokens: 123, CompletionTokens: 5, TotalTokens: 128},
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *answerThenPartialUsageModel) Info() model.Info {
+	return model.Info{Name: "order-model", ContextWindow: 8192}
+}
+
+// G2 回归测试：非分片回答后跟分片 Usage 尾帧时，保持 answer -> usage 顺序且校准为 123。
+func TestContextUsageTracking_PreservesOrderWhenPartialUsageFollowsAnswer(t *testing.T) {
+	ctx := context.Background()
+	var callbackUsages []*model.ContextWindowUsage
+	a := llmagent.New(
+		"assistant",
+		llmagent.WithInstruction("Answer."),
+		llmagent.WithModel(&answerThenPartialUsageModel{}),
+		llmagent.WithMaxLLMCalls(1),
+	)
+	r := runner.NewRunner("test-app", a, runner.WithSessionService(inmemory.NewSessionService()))
+
+	evCh, err := r.Run(
+		ctx,
+		"u1",
+		"s-g2",
+		model.NewUserMessage("hi"),
+		agent.WithContextUsageTracking(
+			agent.WithContextUsageEmitEvent(true),
+			agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+				callbackUsages = append(callbackUsages, u)
+			}),
+		),
+	)
+	require.NoError(t, err)
+
+	var seenOrder []string
+	var extUsages []model.ContextWindowUsage
+	for ev := range evCh {
+		if ev.Response != nil {
+			if ev.Response.Object == model.ObjectTypeChatCompletion && len(ev.Response.Choices) > 0 {
+				seenOrder = append(seenOrder, "answer")
+			} else if ev.Response.Object == model.ObjectTypeChatCompletionChunk && ev.Response.IsPartial {
+				seenOrder = append(seenOrder, "usage")
+			}
+		}
+		if u, ok, extErr := event.GetExtension[model.ContextWindowUsage](ev, event.ContextUsageExtensionKey); extErr == nil && ok {
+			extUsages = append(extUsages, u)
+		}
+	}
+
+	require.Equal(t, []string{"answer", "usage"}, seenOrder)
+	require.Len(t, callbackUsages, 1)
+	require.Equal(t, 123, callbackUsages[0].PromptTokens)
+	require.Len(t, extUsages, 1)
+	require.Equal(t, 123, extUsages[0].PromptTokens)
+}
+
+type partialOnlyModel struct{}
+
+func (m *partialOnlyModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 2)
+	ch <- &model.Response{
+		ID:        "p-1",
+		Object:    model.ObjectTypeChatCompletionChunk,
+		IsPartial: true,
+		Choices: []model.Choice{{
+			Index: 0,
+			Delta: model.NewAssistantMessage("part1"),
+		}},
+	}
+	ch <- &model.Response{
+		ID:        "p-1",
+		Object:    model.ObjectTypeChatCompletionChunk,
+		IsPartial: true,
+		Usage:     &model.Usage{PromptTokens: 123, CompletionTokens: 3, TotalTokens: 126},
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *partialOnlyModel) Info() model.Info {
+	return model.Info{Name: "partial-only-model", ContextWindow: 8192}
+}
+
+// G3 回归测试：仅有分片的响应流结束时，发出独立诊断事件携带最终校准快照（PromptTokens=123）。
+func TestContextUsageTracking_PartialOnlyStreamEmitsDiagnosticExtension(t *testing.T) {
+	ctx := context.Background()
+	var callbackUsages []*model.ContextWindowUsage
+	a := llmagent.New(
+		"assistant",
+		llmagent.WithInstruction("Answer."),
+		llmagent.WithModel(&partialOnlyModel{}),
+		llmagent.WithMaxLLMCalls(1),
+	)
+	r := runner.NewRunner("test-app", a, runner.WithSessionService(inmemory.NewSessionService()))
+
+	evCh, err := r.Run(
+		ctx,
+		"u1",
+		"s-g3",
+		model.NewUserMessage("hi"),
+		agent.WithContextUsageTracking(
+			agent.WithContextUsageEmitEvent(true),
+			agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+				callbackUsages = append(callbackUsages, u)
+			}),
+		),
+	)
+	require.NoError(t, err)
+
+	var extUsages []model.ContextWindowUsage
+	for ev := range evCh {
+		if u, ok, extErr := event.GetExtension[model.ContextWindowUsage](ev, event.ContextUsageExtensionKey); extErr == nil && ok {
+			extUsages = append(extUsages, u)
+		}
+	}
+
+	require.Len(t, callbackUsages, 1)
+	require.Equal(t, 123, callbackUsages[0].PromptTokens)
+	require.Len(t, extUsages, 1)
+	require.Equal(t, 123, extUsages[0].PromptTokens)
+}

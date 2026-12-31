@@ -126,3 +126,17 @@ func (t *NamedTool) SkipSummarization() bool {
 	}
 	return false
 }
+
+// StreamInner 报告底层原始工具是否真正支持流式调用且未关闭流式偏好，
+// 避免 NamedTool 被外层包装（如 tool.WithMetadata）后将同步工具误判为流式工具。
+func (t *NamedTool) StreamInner() bool {
+	if t == nil || t.original == nil {
+		return false
+	}
+	type streamPref interface{ StreamInner() bool }
+	if p, ok := t.original.(streamPref); ok && !p.StreamInner() {
+		return false
+	}
+	_, ok := t.original.(tool.StreamableTool)
+	return ok
+}

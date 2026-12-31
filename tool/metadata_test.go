@@ -157,4 +157,32 @@ func TestToolMetadata_PreservesInterfaceCapabilities(t *testing.T) {
 	pref, okPref := dualOff.(interface{ StreamInner() bool })
 	require.True(t, okPref)
 	require.False(t, pref.StreamInner())
+
+	// G1 回归测试：NamedTool 外层再套 WithMetadata 时，StreamInner 必须忠实反映底层工具能力。
+	namedSync := itool.NewNamedToolSet(&stubToolSet{
+		name:  "ts",
+		tools: []tool.Tool{&stubTool{name: "sync"}},
+	}).Tools(context.Background())[0]
+	wrappedNamedSync := tool.WithMetadata(namedSync, meta)
+	pref, okPref = wrappedNamedSync.(interface{ StreamInner() bool })
+	require.True(t, okPref)
+	require.False(t, pref.StreamInner(), "WithMetadata(NamedTool(sync)) must report StreamInner()==false")
+
+	namedStream := itool.NewNamedToolSet(&stubToolSet{
+		name:  "ts",
+		tools: []tool.Tool{&streamOnlyStubTool{name: "stream"}},
+	}).Tools(context.Background())[0]
+	wrappedNamedStream := tool.WithMetadata(namedStream, meta)
+	pref, okPref = wrappedNamedStream.(interface{ StreamInner() bool })
+	require.True(t, okPref)
+	require.True(t, pref.StreamInner(), "WithMetadata(NamedTool(stream)) must report StreamInner()==true")
+
+	namedDualOff := itool.NewNamedToolSet(&stubToolSet{
+		name:  "ts",
+		tools: []tool.Tool{&dualStubTool{name: "dual_off", streamInner: false}},
+	}).Tools(context.Background())[0]
+	wrappedNamedDualOff := tool.WithMetadata(namedDualOff, meta)
+	pref, okPref = wrappedNamedDualOff.(interface{ StreamInner() bool })
+	require.True(t, okPref)
+	require.False(t, pref.StreamInner(), "WithMetadata(NamedTool(dual_off)) must preserve StreamInner()==false")
 }

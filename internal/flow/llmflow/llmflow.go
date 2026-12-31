@@ -835,6 +835,19 @@ func (f *Flow) processStreamingResponses(
 			return emitOneResponse(response, nil)
 		}
 		if response.IsPartial {
+			if pendingNonPartial != nil {
+				// 已有待发非分片响应时必须先发出它，避免与后到分片发生事件顺序反转。
+				prev := pendingNonPartial
+				pendingNonPartial = nil
+				var finalized *model.ContextWindowUsage
+				if response.Usage != nil && response.Usage.PromptTokens > 0 {
+					finalized = finalizeUsageOnce(response)
+				}
+				if !emitOneResponse(prev, finalized) {
+					return false
+				}
+				return emitOneResponse(response, nil)
+			}
 			if response.Usage != nil && response.Usage.PromptTokens > 0 {
 				lateUsageResp = response
 			}
@@ -862,7 +875,8 @@ func (f *Flow) processStreamingResponses(
 		return true
 	})
 
-	// 流结束时统一处理尚未发布的候选非分片响应（在发出事件前附加最终快照），或兜底发布估算快照。
+	// 流结束时统一处理尚未发布的候选非分片响应（在发出事件前附加最终快照），
+	// 若整条流仅有分片响应且开启了 EmitEvent，则发出独立的非持久化诊断事件承载最终快照。
 	if err == nil {
 		usageSource := lateUsageResp
 		if pendingNonPartial != nil {
@@ -872,8 +886,30 @@ func (f *Flow) processStreamingResponses(
 			finalized := finalizeUsageOnce(usageSource)
 			_ = emitOneResponse(pendingNonPartial, finalized)
 			pendingNonPartial = nil
-		} else {
-			_ = finalizeUsageOnce(usageSource)
+		} else if finalized := finalizeUsageOnce(usageSource); finalized != nil {
+			eventInvocation := invocation
+			if eventInvocation == nil {
+				eventInvocation = currentInvocation
+			}
+			if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
+				collector.Config().EmitEvent {
+				diagEv := event.New(
+					flowInvocationID(eventInvocation),
+					flowAgentName(eventInvocation),
+					event.WithResponse(&model.Response{
+						Object:    model.ObjectTypeContextUsage,
+						Done:      false,
+						IsPartial: true,
+					}),
+				)
+				if extErr := event.SetExtension(
+					diagEv,
+					event.ContextUsageExtensionKey,
+					finalized,
+				); extErr == nil {
+					agent.EmitEvent(ctx, eventInvocation, eventChan, diagEv)
+				}
+			}
 		}
 	}
 	if err != nil {
