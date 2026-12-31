@@ -1059,8 +1059,8 @@ type RunOptions struct {
 	// ExecutionTraceEnabled enables in-process execution trace recording for this run.
 	ExecutionTraceEnabled bool
 
-	// ContextUsage 配置本次 Run 的上下文窗口占用追踪（默认关闭）。
-	ContextUsage ContextUsageConfig
+	// ContextUsage 配置本次 Run 的上下文窗口占用追踪（默认 nil 表示关闭，按需分配以避免关闭态结构体膨胀）。
+	ContextUsage *ContextUsageConfig
 
 	// RequestID is the request id of the request.
 	RequestID string
@@ -1338,6 +1338,10 @@ func (inv *Invocation) Clone(invocationOpts ...InvocationOptions) *Invocation {
 		parent:          inv,
 		state:           inv.cloneState(),
 	}
+	if inv.RunOptions.ContextUsage != nil {
+		cp := *inv.RunOptions.ContextUsage
+		newInv.RunOptions.ContextUsage = &cp
+	}
 
 	for _, opt := range invocationOpts {
 		opt(newInv)
@@ -1409,6 +1413,10 @@ func (inv *Invocation) View(invocationOpts ...InvocationOptions) *Invocation {
 		timingInfo:         inv.timingInfo,
 		llmCallCount:       inv.llmCallCount,
 		toolIterationCount: inv.toolIterationCount,
+	}
+	if inv.RunOptions.ContextUsage != nil {
+		cp := *inv.RunOptions.ContextUsage
+		view.RunOptions.ContextUsage = &cp
 	}
 	for _, opt := range invocationOpts {
 		opt(view)

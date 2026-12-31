@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
@@ -113,6 +114,9 @@ type actualCallTracker struct {
 type actualCallCapture struct {
 	mu           sync.Mutex
 	candidateReq *model.Request
+	isIter       bool
+	chanClosed   bool
+	reportedReq  bool
 	model        model.Model
 	req          *model.Request
 }
@@ -121,12 +125,37 @@ func freezeActualRequest(req *model.Request) *model.Request {
 	if req == nil {
 		return nil
 	}
-	return &model.Request{
+	frozen := &model.Request{
 		Messages: model.CloneMessagesSnapshot(req.Messages),
 	}
+	if req.Tools != nil {
+		frozen.Tools = make(map[string]tool.Tool, len(req.Tools))
+		for name, t := range req.Tools {
+			frozen.Tools[name] = t
+		}
+	}
+	return frozen
 }
 
-// capture 在嵌套包装模型上报获胜候选时立即冻结请求快照，避免后续 defer 恢复引发竞态。
+func sameModelRef(a, b model.Model) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	if va.Comparable() && vb.Comparable() {
+		return a == b
+	}
+	return a.Info() == b.Info()
+}
+
+// capture 在嵌套包装模型或主动上报模型回调时立即冻结不可变请求快照（含 Messages 与 Tools）。
+// 允许同一获胜模型先上报模型信息、待其异步 channel 正常关闭后再补交冻结请求。
 func (c *actualCallCapture) capture(m model.Model, req *model.Request) {
 	if c == nil || m == nil {
 		return
@@ -136,19 +165,85 @@ func (c *actualCallCapture) capture(m model.Model, req *model.Request) {
 	if c.model == nil {
 		c.model = m
 		c.req = frozen
+	} else if sameModelRef(c.model, m) && c.req == nil && frozen != nil {
+		c.req = frozen
 	}
 	c.mu.Unlock()
 }
 
-// resolveAndFreeze 在候选 yield 回调内返回已捕获或即时冻结的获胜候选模型与消息快照。
-func (c *actualCallCapture) resolveAndFreeze(fallbackModel model.Model) (model.Model, *model.Request) {
+func (c *actualCallCapture) markChannelClosed() {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
-	m, req := c.model, c.req
+	c.chanClosed = true
 	c.mu.Unlock()
+}
+
+// resolveOnFirstChunk 在收到首个非错误分片时解析获胜候选：
+//   - 若候选已通过 ReportActualCall 主动上报，直接返回已冻结快照；
+//   - 若候选为同步 IterModel，在当前 yield 回调内同步冻结 candidateReq；
+//   - 若候选为未主动上报的异步 channel 模型，此时 channel 尚未关闭，只上报模型不碰可变 candidateReq，避免数据竞争。
+func (c *actualCallCapture) resolveOnFirstChunk(fallbackModel model.Model) (model.Model, *model.Request) {
+	c.mu.Lock()
+	m, req, isIter := c.model, c.req, c.isIter
 	if m != nil {
+		if req != nil {
+			c.reportedReq = true
+		}
+		c.mu.Unlock()
 		return m, req
 	}
-	return fallbackModel, freezeActualRequest(c.candidateReq)
+	if !isIter {
+		c.mu.Unlock()
+		return fallbackModel, nil
+	}
+	c.mu.Unlock()
+
+	frozen := freezeActualRequest(c.candidateReq)
+	c.mu.Lock()
+	if c.model == nil {
+		c.model = fallbackModel
+		c.req = frozen
+		c.reportedReq = true
+	}
+	resModel, resReq := c.model, c.req
+	c.mu.Unlock()
+	return resModel, resReq
+}
+
+// resolveAfterStream 在获胜候选流结束后补报快照：
+//   - 对嵌套包装模型，若其内部在 channel 关闭后补报了冻结请求，向上透传；
+//   - 对未主动上报的异步 channel 模型，仅在 responseChan 正常关闭（已建立 happens-before 边界）后才安全冻结 candidateReq。
+func (c *actualCallCapture) resolveAfterStream(fallbackModel model.Model) (model.Model, *model.Request) {
+	c.mu.Lock()
+	if c.reportedReq {
+		c.mu.Unlock()
+		return nil, nil
+	}
+	if c.model != nil && c.req != nil {
+		c.reportedReq = true
+		m, req := c.model, c.req
+		c.mu.Unlock()
+		return m, req
+	}
+	if c.model != nil || c.isIter || !c.chanClosed {
+		c.mu.Unlock()
+		return nil, nil
+	}
+	c.mu.Unlock()
+
+	frozen := freezeActualRequest(c.candidateReq)
+	c.mu.Lock()
+	if !c.reportedReq && c.model == nil {
+		c.model = fallbackModel
+		c.req = frozen
+		c.reportedReq = true
+		c.mu.Unlock()
+		return fallbackModel, frozen
+	}
+	c.mu.Unlock()
+	return nil, nil
 }
 
 type attempt struct {
@@ -174,12 +269,17 @@ func (m *failoverModel) prepareAttempt(
 		}
 		attemptCtx, cancel := context.WithCancel(ctx)
 		// 仅在上游开启上下文用量统计时注入隔离回调，关闭态保持零额外分配与零结构体膨胀。
-		var actual *actualCallCapture
+		var (
+			actual *actualCallCapture
+			seq    model.Seq[*model.Response]
+		)
 		if tracker != nil {
 			actual = &actualCallCapture{candidateReq: candidateRequest}
 			attemptCtx = model.WithActualCallReporter(attemptCtx, actual.capture)
+			seq, err = sequenceForCandidateTracked(attemptCtx, m.candidates[i], candidateRequest, actual)
+		} else {
+			seq, err = sequenceForCandidate(attemptCtx, m.candidates[i], candidateRequest)
 		}
-		seq, err := sequenceForCandidate(attemptCtx, m.candidates[i], candidateRequest)
 		if err == nil {
 			if tracker != nil {
 				tracker.current = actual
@@ -225,7 +325,7 @@ func (m *failoverModel) runAttempts(
 			if !hasFailoverResponseError(cloned) {
 				seenFirstNonErrorChunk = true
 				if tracker != nil && tracker.current != nil {
-					winnerModel, winnerReq := tracker.current.resolveAndFreeze(
+					winnerModel, winnerReq := tracker.current.resolveOnFirstChunk(
 						currentAttempt.candidate,
 					)
 					model.ReportActualCall(ctx, winnerModel, winnerReq)
@@ -259,6 +359,11 @@ func (m *failoverModel) runAttempts(
 			nextAttempt = preparedAttempt
 			return false
 		})
+		if seenFirstNonErrorChunk && tracker != nil && tracker.current != nil {
+			if winnerModel, winnerReq := tracker.current.resolveAfterStream(currentAttempt.candidate); winnerModel != nil && winnerReq != nil {
+				model.ReportActualCall(ctx, winnerModel, winnerReq)
+			}
+		}
 		if currentAttempt.cancel != nil {
 			currentAttempt.cancel()
 		}
@@ -297,6 +402,40 @@ func sequenceForCandidate(
 				return
 			}
 		}
+	}, nil
+}
+
+func sequenceForCandidateTracked(
+	ctx context.Context,
+	candidate model.Model,
+	request *model.Request,
+	actual *actualCallCapture,
+) (model.Seq[*model.Response], error) {
+	if iterModel, ok := candidate.(model.IterModel); ok {
+		actual.isIter = true
+		seq, err := iterModel.GenerateContentIter(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		if seq == nil {
+			return nil, fmt.Errorf("candidate model %q returned nil response sequence", candidate.Info().Name)
+		}
+		return seq, nil
+	}
+	responseChan, err := candidate.GenerateContent(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if responseChan == nil {
+		return nil, fmt.Errorf("candidate model %q returned nil response channel", candidate.Info().Name)
+	}
+	return func(yield func(*model.Response) bool) {
+		for response := range responseChan {
+			if !yield(response) {
+				return
+			}
+		}
+		actual.markChannelClosed()
 	}, nil
 }
 

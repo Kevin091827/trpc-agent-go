@@ -566,7 +566,7 @@ func (f *Flow) runOneStep(
 		}()
 		effectiveContextUsage := agent.MergeContextUsageConfig(
 			f.contextUsage,
-			invocation.RunOptions.ContextUsage,
+			agent.ContextUsageConfigFromRunOptions(&invocation.RunOptions),
 		)
 		if effectiveContextUsage.Enabled {
 			callIndex := len(agent.ContextUsageHistory(invocation)) + 1
@@ -912,10 +912,9 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 		return finalized
 	}
 
-	// 开启上下文用量统计时，对尚未携带真实 PromptTokens 的非分片响应暂存 1 帧，
-	// 以便后续尾帧携带真实 Usage 时优先采纳并统一附加到最终事件；
-	// 同时在收到首个有效分片（含 partial-only 流）当下一次性冻结请求消息快照，
-	// 防止自定义 IterModel 在流结束后通过 defer 恢复 req.Messages 导致裁剪检测失效。
+	// 开启上下文用量统计时，对尚未携带真实 PromptTokens 或异步 channel 尚未关闭的非分片响应暂存 1 帧，
+	// 以便后续尾帧携带真实 Usage 或通道关闭后安全采集最终请求并统一附加到最终事件；
+	// 同步 IterModel 在首个有效分片当下立即冻结请求快照，防止流结束 defer 恢复 req.Messages 导致裁剪检测失效。
 	var pendingNonPartial *model.Response
 	var lateUsageResp *model.Response
 	capturedObserved := false
@@ -926,20 +925,27 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 		}
 		if !capturedObserved && response.Error == nil {
 			capturedObserved = true
-			// 若上游模型（如 channel 模型）已同步通过 ReportActualCall 冻结实际消息快照，
-			// 则绝不再读取 llmRequest.Messages，避免与模型发送协程恢复切片并发竞争。
-			if !collector.HasActualMessages() {
-				collector.CaptureObservedMessages(llmRequest.Messages)
+			// 仅对同步 IterModel 且尚未由 failover/hedge 或 ReportActualCall 上报模型的场景，
+			// 在当前 yield 回调内同步冻结请求快照；未主动上报的异步 channel 模型绝不在此读取可变 llmRequest。
+			if collector.IsSourceIterModel() && !collector.HasActualModel() && !collector.HasActualMessages() {
+				collector.CaptureObservedCall(llmRequest.Messages, llmRequest.Tools)
 			}
 		}
+		canFinalizeNow := collector.HasActualMessages() || collector.HasObservedMessages()
 		if response.IsPartial {
 			if pendingNonPartial != nil {
 				// 已有待发非分片响应时必须先发出它，避免与后到分片发生事件顺序反转。
 				prev := pendingNonPartial
 				pendingNonPartial = nil
 				var finalized *model.ContextWindowUsage
-				if response.Usage != nil && response.Usage.PromptTokens > 0 {
+				if canFinalizeNow && response.Usage != nil && response.Usage.PromptTokens > 0 {
 					finalized = finalizeUsageOnce(response)
+				} else {
+					if response.Usage != nil && response.Usage.PromptTokens > 0 {
+						lateUsageResp = response
+					} else if prev.Usage != nil && prev.Usage.PromptTokens > 0 && lateUsageResp == nil {
+						lateUsageResp = prev
+					}
 				}
 				if !emitOneResponse(prev, finalized) {
 					return false
@@ -951,8 +957,8 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 			}
 			return emitOneResponse(response, nil)
 		}
-		// 当前非分片响应已携带真实 PromptTokens：立即完成校准并按序发出。
-		if response.Usage != nil && response.Usage.PromptTokens > 0 {
+		// 当前非分片响应已携带真实 PromptTokens 且最终请求快照已就绪：立即完成校准并按序发出。
+		if canFinalizeNow && response.Usage != nil && response.Usage.PromptTokens > 0 {
 			finalized := finalizeUsageOnce(response)
 			if pendingNonPartial != nil {
 				prev := pendingNonPartial
@@ -963,9 +969,12 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 			}
 			return emitOneResponse(response, finalized)
 		}
-		// 当前非分片响应暂未携带真实 PromptTokens：暂存为候选最终帧。
+		// 当前非分片响应暂未携带真实 PromptTokens 或等待异步 channel 关闭：暂存为候选最终帧。
 		if pendingNonPartial != nil {
 			prev := pendingNonPartial
+			if prev.Usage != nil && prev.Usage.PromptTokens > 0 && lateUsageResp == nil {
+				lateUsageResp = prev
+			}
 			pendingNonPartial = response
 			return emitOneResponse(prev, nil)
 		}
@@ -978,7 +987,9 @@ func (f *Flow) processStreamingResponsesWithContextUsage(
 	if err == nil {
 		usageSource := lateUsageResp
 		if pendingNonPartial != nil {
-			if usageSource == nil {
+			if pendingNonPartial.Usage != nil && pendingNonPartial.Usage.PromptTokens > 0 {
+				usageSource = pendingNonPartial
+			} else if usageSource == nil {
 				usageSource = pendingNonPartial
 			}
 			finalized := finalizeUsageOnce(usageSource)
@@ -1975,6 +1986,9 @@ func (f *Flow) callLLM(
 				cfg.Callback(ctx, beforeUsage.Clone())
 			}
 		}
+		_, isIter := callModel.(model.IterModel)
+		collector.SetManagedCapture(true)
+		collector.SetSourceIsIterModel(isIter)
 		ctx = model.WithActualCallReporter(ctx, collector.SetActualCall)
 	}
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
@@ -2137,6 +2151,21 @@ func (f *Flow) generateContentSeq(
 			err,
 		)
 		return nil, err
+	}
+
+	if collector := contextusage.FromInvocation(invocation); collector != nil {
+		return normalizeResponseIDs(func(yield func(*model.Response) bool) {
+			for resp := range responseChan {
+				if !yield(resp) {
+					return
+				}
+			}
+			// 仅当 responseChan 正常关闭（与生产协程建立 happens-before 边界）且模型未主动上报时，
+			// 才安全采集最终请求快照，避免与生产协程 defer 恢复 llmRequest 发生并发读写竞争。
+			if !collector.HasActualMessages() {
+				collector.CaptureObservedCall(llmRequest.Messages, llmRequest.Tools)
+			}
+		}), nil
 	}
 
 	return normalizeResponseIDs(func(yield func(*model.Response) bool) {

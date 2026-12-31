@@ -36,6 +36,37 @@ func mergeConsecutiveMessages(
 	return merged
 }
 
+// mergeConsecutiveMessagesWithGroups 在合并相邻同角色消息的同时记录每条结果消息对应的原始索引分组，
+// 供上下文用量追踪在合并后精确保留各原始消息来源并仅将新增分隔符归属给合并插件。
+func mergeConsecutiveMessagesWithGroups(
+	messages []model.Message,
+	separator string,
+) ([]model.Message, [][]int) {
+	if len(messages) == 0 {
+		return messages, nil
+	}
+	merged := make([]model.Message, 0, len(messages))
+	groups := make([][]int, 0, len(messages))
+	for i, msg := range messages {
+		if len(merged) == 0 {
+			merged = append(merged, cloneMessage(msg))
+			groups = append(groups, []int{i})
+			continue
+		}
+		last := merged[len(merged)-1]
+		if !canMergeConsecutiveMessage(last) ||
+			!canMergeConsecutiveMessage(msg) ||
+			last.Role != msg.Role {
+			merged = append(merged, cloneMessage(msg))
+			groups = append(groups, []int{i})
+			continue
+		}
+		merged[len(merged)-1] = mergeMessage(last, msg, separator)
+		groups[len(groups)-1] = append(groups[len(groups)-1], i)
+	}
+	return merged, groups
+}
+
 func canMergeConsecutiveMessage(msg model.Message) bool {
 	if msg.ToolID != "" || msg.ToolName != "" {
 		return false

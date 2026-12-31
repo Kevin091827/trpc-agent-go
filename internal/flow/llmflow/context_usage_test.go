@@ -11,6 +11,7 @@ package llmflow_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -31,6 +34,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model/hedge"
 	openaimodel "trpc.group/trpc-go/trpc-agent-go/model/openai"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
+	"trpc.group/trpc-go/trpc-agent-go/plugin/messagemerger"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -3411,3 +3415,859 @@ func (s *staticSessionSummarizer) Summarize(_ context.Context, _ *session.Sessio
 func (s *staticSessionSummarizer) SetPrompt(string)         {}
 func (s *staticSessionSummarizer) SetModel(model.Model)     {}
 func (s *staticSessionSummarizer) Metadata() map[string]any { return nil }
+
+// asyncRestoringChannelModel 仅实现普通 model.Model（非 IterModel）：
+// 同步使用 HeadOut 裁剪请求，再在后台协程发送响应并在 defer 中先恢复 req.Messages 后关闭 channel。
+type asyncRestoringChannelModel struct {
+	name          string
+	contextWindow int
+	headOutMax    int
+	reportActual  bool
+	counter       model.TokenCounter
+}
+
+func (m *asyncRestoringChannelModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	orig := req.Messages
+	if m.headOutMax > 0 {
+		if tailored, err := model.NewHeadOutStrategy(m.counter).TailorMessages(ctx, req.Messages, m.headOutMax); err == nil {
+			req.Messages = tailored
+		}
+	}
+	pt, _ := m.counter.CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
+	if m.reportActual {
+		model.ReportActualCall(ctx, m, req)
+	}
+	ch := make(chan *model.Response, 1)
+	go func() {
+		defer close(ch)
+		defer func() {
+			req.Messages = orig
+		}()
+		ch <- &model.Response{
+			ID:     "async-restoring-1",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Choices: []model.Choice{{
+				Index:   0,
+				Message: model.NewAssistantMessage("ok"),
+			}},
+			Usage: &model.Usage{
+				PromptTokens:     pt,
+				CompletionTokens: 1,
+				TotalTokens:      pt + 1,
+			},
+		}
+	}()
+	return ch, nil
+}
+
+func (m *asyncRestoringChannelModel) Info() model.Info {
+	return model.Info{Name: m.name, ContextWindow: m.contextWindow}
+}
+
+// imageDowngradeModel 模拟模型适配器在发送前将图片 Detail 从 high 降级为 low。
+type imageDowngradeModel struct {
+	name          string
+	contextWindow int
+	counter       model.TokenCounter
+}
+
+func (m *imageDowngradeModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	for i := range req.Messages {
+		for j := range req.Messages[i].ContentParts {
+			if req.Messages[i].ContentParts[j].Image != nil && req.Messages[i].ContentParts[j].Image.Detail == "high" {
+				req.Messages[i].ContentParts[j].Image.Detail = "low"
+			}
+		}
+	}
+	pt, _ := m.counter.CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{
+		ID:     "img-downgrade-1",
+		Object: model.ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []model.Choice{{
+			Index:   0,
+			Message: model.NewAssistantMessage("ok"),
+		}},
+		Usage: &model.Usage{PromptTokens: pt, CompletionTokens: 1, TotalTokens: pt + 1},
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *imageDowngradeModel) Info() model.Info {
+	return model.Info{Name: m.name, ContextWindow: m.contextWindow}
+}
+
+// strictUTF8TokenCounter 模拟严格校验 UTF-8 的计数器：按 rune 计 1 Token，遇到非法 UTF-8 报错并计数。
+type strictUTF8TokenCounter struct {
+	invalidCount *atomic.Int32
+	rejectOnBad  bool
+}
+
+func (c strictUTF8TokenCounter) countStr(s string) (int, error) {
+	if !utf8.ValidString(s) {
+		if c.invalidCount != nil {
+			c.invalidCount.Add(1)
+		}
+		if c.rejectOnBad {
+			return 0, errors.New("invalid utf-8 sequence")
+		}
+	}
+	return utf8.RuneCountInString(s), nil
+}
+
+func (c strictUTF8TokenCounter) CountTokens(_ context.Context, msg model.Message) (int, error) {
+	total := 0
+	if msg.Content != "" {
+		n, err := c.countStr(msg.Content)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	if msg.ReasoningContent != "" {
+		n, err := c.countStr(msg.ReasoningContent)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	for _, p := range msg.ContentParts {
+		if p.Text != nil && *p.Text != "" {
+			n, err := c.countStr(*p.Text)
+			if err != nil {
+				return 0, err
+			}
+			total += n
+		}
+	}
+	return total, nil
+}
+
+func (c strictUTF8TokenCounter) CountTokensRange(ctx context.Context, msgs []model.Message, start, end int) (int, error) {
+	total := 0
+	for i := start; i < end; i++ {
+		n, err := c.CountTokens(ctx, msgs[i])
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
+// dynamicDeadlineOrderTool 模拟指针型业务工具：每次生成 Declaration 时动态刷新查询截止时间。
+type dynamicDeadlineOrderTool struct {
+	name string
+	seq  atomic.Int64
+}
+
+func (t *dynamicDeadlineOrderTool) Declaration() *tool.Declaration {
+	step := t.seq.Add(1)
+	return &tool.Declaration{
+		Name:        t.name,
+		Description: fmt.Sprintf("Query recent customer orders before deadline 2026-12-31T23:59:%02dZ", step%60),
+		InputSchema: &tool.Schema{
+			Type: "object",
+			Properties: map[string]*tool.Schema{
+				"order_id": {Type: "string", Description: "Order identifier"},
+			},
+		},
+	}
+}
+
+func (t *dynamicDeadlineOrderTool) Call(_ context.Context, _ []byte) (any, error) {
+	return map[string]any{"status": "ok"}, nil
+}
+
+// actualToolsReportModel 模拟模型适配器主动通过 ReportActualCall 上报最终实际发送的工具集（含非 nil 空表）。
+type actualToolsReportModel struct {
+	name          string
+	contextWindow int
+	dropTools     bool
+	headOutMax    int
+	promptTokens  int
+	counter       model.TokenCounter
+}
+
+func (m *actualToolsReportModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	if m.headOutMax > 0 {
+		if tailored, err := model.NewHeadOutStrategy(m.counter).TailorMessages(ctx, req.Messages, m.headOutMax); err == nil {
+			req.Messages = tailored
+		}
+	}
+	reported := &model.Request{
+		Messages: req.Messages,
+		Tools:    req.Tools,
+	}
+	if m.dropTools {
+		reported.Tools = map[string]tool.Tool{}
+	}
+	model.ReportActualCall(ctx, m, reported)
+	pt := m.promptTokens
+	if pt <= 0 {
+		pt, _ = m.counter.CountTokensRange(ctx, reported.Messages, 0, len(reported.Messages))
+		if len(reported.Tools) > 0 {
+			tt, _ := model.CountToolsTokens(ctx, m.counter, reported.Tools)
+			pt += tt
+		}
+	}
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{
+		ID:     "actual-tools-1",
+		Object: model.ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []model.Choice{{
+			Index:   0,
+			Message: model.NewAssistantMessage("ok"),
+		}},
+		Usage: &model.Usage{PromptTokens: pt, CompletionTokens: 1, TotalTokens: pt + 1},
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *actualToolsReportModel) Info() model.Info {
+	return model.Info{Name: m.name, ContextWindow: m.contextWindow}
+}
+
+// TestContextUsageTracking_RecheckSixthRoundAllFixes 覆盖第六轮复审的 P1-1 ~ P1-4 与 P2-1 ~ P2-4。
+func segmentTokensBySource(u *model.ContextWindowUsage, source string) int {
+	if u == nil {
+		return 0
+	}
+	total := 0
+	for _, seg := range u.Segments {
+		if seg.Source == source {
+			total += seg.EstimatedTokens
+		}
+	}
+	return total
+}
+
+func TestContextUsageTracking_RecheckSixthRoundAllFixes(t *testing.T) {
+	ctx := context.Background()
+	counter := runeTokenCounter{}
+
+	// P1-1：未主动上报的异步 channel 模型在发送后 defer 恢复 req.Messages（direct / failover / hedge / nested），
+	// 与主动上报、关闭统计对照组均无数据竞争且结果确定。
+	t.Run("p1_1_unreported_async_channel_model_no_race", func(t *testing.T) {
+		buildModels := func(reportActual bool) map[string]model.Model {
+			base := func() model.Model {
+				return &asyncRestoringChannelModel{
+					name:          "async-ch",
+					contextWindow: 4096,
+					headOutMax:    2,
+					reportActual:  reportActual,
+					counter:       counter,
+				}
+			}
+			fo, err := failover.New(failover.WithCandidates(
+				&exactEchoPromptTokensModel{name: "primary-fail", contextWindow: 16384, fail: true},
+				base(),
+			))
+			require.NoError(t, err)
+			hg, err := hedge.New(hedge.WithCandidates(base()))
+			require.NoError(t, err)
+			nested, err := failover.New(failover.WithCandidates(
+				&exactEchoPromptTokensModel{name: "nested-primary-fail", contextWindow: 16384, fail: true},
+				hg,
+			))
+			require.NoError(t, err)
+			return map[string]model.Model{
+				"direct":   base(),
+				"failover": fo,
+				"hedge":    hg,
+				"nested":   nested,
+			}
+		}
+
+		for _, mode := range []string{"unreported", "reported", "off"} {
+			models := buildModels(mode == "reported")
+			for path, mdl := range models {
+				t.Run(mode+"_"+path, func(t *testing.T) {
+					a := llmagent.New(
+						"async-ch-agent",
+						llmagent.WithModel(mdl),
+						llmagent.WithInstruction("S"),
+					)
+					r := runner.NewRunner("app", a)
+					var got *model.ContextWindowUsage
+					runOpts := []agent.RunOption{
+						agent.WithMessages([]model.Message{
+							model.NewUserMessage(strings.Repeat("x", 200)),
+							model.NewAssistantMessage(strings.Repeat("y", 200)),
+							model.NewUserMessage("U"),
+						}),
+					}
+					if mode != "off" {
+						runOpts = append(runOpts, agent.WithContextUsageTracking(
+							agent.WithContextUsageTokenCounter(counter),
+							agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+						))
+					}
+					evCh, err := r.Run(ctx, "u1", "s-"+mode+"-"+path, model.NewUserMessage("U"), runOpts...)
+					require.NoError(t, err)
+					for range evCh {
+					}
+					if mode == "off" {
+						require.Nil(t, got)
+						return
+					}
+					require.NotNil(t, got)
+					require.Equal(t, 4096, got.ContextWindow)
+					require.Equal(t, 2, got.PromptTokens)
+					require.Equal(t, 2, got.UsedTokens)
+					if mode == "reported" {
+						require.True(t, got.Tailored)
+						require.Equal(t, 2, got.EstimatedTotal)
+					} else {
+						// 未主动上报时在 channel 关闭后安全读取，req.Messages 已被生产协程恢复为原始 402。
+						require.False(t, got.Tailored)
+						require.Equal(t, 402, got.EstimatedTotal)
+					}
+				})
+			}
+		}
+	})
+
+	// P1-2a：OpenAI 默认 MiddleOut 裁剪策略预算充足时仅对空 Content 补空格，
+	// 完整保留 400 字插件 ContentParts 来源且不误置 Tailored=true。
+	t.Run("p1_2a_openai_default_middleout_whitespace_normalization", func(t *testing.T) {
+		partsCounter := strictUTF8TokenCounter{}
+		pluginBody := strings.Repeat("P", 400)
+		for _, enableTailoring := range []bool{false, true} {
+			name := "tailoring_off"
+			if enableTailoring {
+				name = "tailoring_on"
+			}
+			t.Run(name, func(t *testing.T) {
+				var capturedBody string
+				transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					raw, _ := io.ReadAll(r.Body)
+					capturedBody = string(raw)
+					body := `{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":403,"completion_tokens":1,"total_tokens":404}}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				})
+				mdl := openaimodel.New(
+					"gpt-4o",
+					openaimodel.WithAPIKey("test-key"),
+					openaimodel.WithBaseURL("https://example.invalid/v1"),
+					openaimodel.WithEnableTokenTailoring(enableTailoring),
+					openaimodel.WithTokenCounter(partsCounter),
+					openaimodel.WithHTTPClientOptions(openaimodel.WithHTTPClientTransport(transport)),
+				)
+				plg := &funcBeforeModelPlugin{
+					name: "parts_injector",
+					fn: func(req *model.Request) {
+						txt := pluginBody
+						req.Messages = append(req.Messages, model.Message{
+							Role: model.RoleUser,
+							ContentParts: []model.ContentPart{{
+								Type: model.ContentTypeText,
+								Text: &txt,
+							}},
+						})
+					},
+				}
+				a := llmagent.New("oai-norm-agent", llmagent.WithModel(mdl), llmagent.WithInstruction("I"))
+				r := runner.NewRunner("app", a, runner.WithPlugins(plg))
+				var got *model.ContextWindowUsage
+				evCh, err := r.Run(ctx, "u1", "s-norm-"+name, model.NewUserMessage("U"),
+					agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(partsCounter),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+					),
+				)
+				require.NoError(t, err)
+				for range evCh {
+				}
+				require.Contains(t, capturedBody, pluginBody)
+				var wirePayload struct {
+					Messages []json.RawMessage `json:"messages"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(capturedBody), &wirePayload))
+				require.Len(t, wirePayload.Messages, 3)
+				require.NotNil(t, got)
+				require.False(t, got.Tailored, "whitespace-only validator normalization must not set Tailored=true")
+				require.Equal(t, 1, got.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+				require.Equal(t, 1, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+				if enableTailoring {
+					require.Equal(t, 403, got.EstimatedTotal)
+					require.Equal(t, 401, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+				} else {
+					require.Equal(t, 402, got.EstimatedTotal)
+					require.Equal(t, 400, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+				}
+			})
+		}
+	})
+
+	// P1-2b：插件追加 400 字正文与 high 细节图片，模型仅将图片 Detail 降级为 low（direct 与 hedge），
+	// 新图片成本按 low 重算为 410，且完整保留插件来源而不落入 history。
+	t.Run("p1_2b_plugin_image_detail_downgrade_preserves_origin", func(t *testing.T) {
+		imgCounter := imageDetailTokenCounter{}
+		buildPair := func() map[string]model.Model {
+			direct := &imageDowngradeModel{name: "img-m", contextWindow: 8192, counter: imgCounter}
+			hg, err := hedge.New(hedge.WithCandidates(&imageDowngradeModel{name: "img-m", contextWindow: 8192, counter: imgCounter}))
+			require.NoError(t, err)
+			return map[string]model.Model{"direct": direct, "hedge": hg}
+		}
+		for path, mdl := range buildPair() {
+			t.Run(path, func(t *testing.T) {
+				plg := &funcBeforeModelPlugin{
+					name: "img_plugin",
+					fn: func(req *model.Request) {
+						txt := strings.Repeat("Z", 400)
+						req.Messages = append(req.Messages, model.Message{
+							Role: model.RoleUser,
+							ContentParts: []model.ContentPart{
+								{Type: model.ContentTypeText, Text: &txt},
+								{Type: model.ContentTypeImage, Image: &model.Image{URL: "https://example.com/pic.png", Detail: "high"}},
+							},
+						})
+					},
+				}
+				a := llmagent.New("img-down-agent", llmagent.WithModel(mdl))
+				r := runner.NewRunner("app", a, runner.WithPlugins(plg))
+				var got *model.ContextWindowUsage
+				evCh, err := r.Run(ctx, "u1", "s-img-"+path, model.NewUserMessage("U"),
+					agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(imgCounter),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+					),
+				)
+				require.NoError(t, err)
+				for range evCh {
+				}
+				require.NotNil(t, got)
+				require.Equal(t, 411, got.EstimatedTotal)
+				require.Equal(t, 410, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+				require.Equal(t, 1, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+			})
+		}
+	})
+
+	// P1-3：内置 messagemerger 合并与纯调序 BeforeModel 回调均完整保留 rules/global_instruction 与 injected_context。
+	t.Run("p1_3_messagemerger_and_reorder_preserve_origins", func(t *testing.T) {
+		globalRule := strings.Repeat("G", 400)
+		injectedSys := strings.Repeat("I", 800)
+
+		runCase := func(useMerger bool, swapInCallback bool) *model.ContextWindowUsage {
+			var opts []llmagent.Option
+			opts = append(opts,
+				llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}),
+				llmagent.WithGlobalInstruction(globalRule),
+			)
+			if swapInCallback {
+				cb := model.NewCallbacks()
+				cb.RegisterBeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					if len(args.Request.Messages) >= 2 {
+						args.Request.Messages[0], args.Request.Messages[1] = args.Request.Messages[1], args.Request.Messages[0]
+					}
+					return nil, nil
+				})
+				opts = append(opts, llmagent.WithModelCallbacks(cb))
+			}
+			a := llmagent.New("merge-origin-agent", opts...)
+			var rOpts []runner.Option
+			if useMerger {
+				rOpts = append(rOpts, runner.WithPlugins(messagemerger.New()))
+			}
+			r := runner.NewRunner("app", a, rOpts...)
+			var got *model.ContextWindowUsage
+			evCh, err := r.Run(ctx, "u1", "s-merge", model.NewUserMessage("U"),
+				agent.WithInjectedContextMessages([]model.Message{model.NewSystemMessage(injectedSys)}),
+				agent.WithContextUsageTracking(
+					agent.WithContextUsageTokenCounter(counter),
+					agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+				),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.NotNil(t, got)
+			return got
+		}
+
+		// 对照组：无合并、无调序。
+		uBase := runCase(false, false)
+		require.Equal(t, 1201, uBase.EstimatedTotal)
+		require.Equal(t, 400, segmentTokensBySource(uBase, "global_instruction"))
+		require.Equal(t, 800, segmentTokensBySource(uBase, "injected_context"))
+		require.Equal(t, 0, segmentTokensBySource(uBase, "plugin_prompt"))
+
+		// 内置 messagemerger：增加 "\n\n"（2 字符），原 400 与 800 完整保留，仅 2 归入 plugin_prompt。
+		uMerged := runCase(true, false)
+		require.Equal(t, 1203, uMerged.EstimatedTotal)
+		require.Equal(t, 400, segmentTokensBySource(uMerged, "global_instruction"))
+		require.Equal(t, 800, segmentTokensBySource(uMerged, "injected_context"))
+		require.Equal(t, 2, segmentTokensBySource(uMerged, "plugin_prompt"))
+
+		// 纯调序 BeforeModel 回调：交换两条 System 消息，零误归。
+		uSwapped := runCase(false, true)
+		require.Equal(t, 1201, uSwapped.EstimatedTotal)
+		require.Equal(t, 400, segmentTokensBySource(uSwapped, "global_instruction"))
+		require.Equal(t, 800, segmentTokensBySource(uSwapped, "injected_context"))
+		require.Equal(t, 0, segmentTokensBySource(uSwapped, "before_model_callback"))
+	})
+
+	// P1-4：UTF-8 尾字节碰撞（允/禁/🔁 尾字节均为 0x81）的多点编辑不切碎字符，严格 UTF-8 计数器零非法输入。
+	t.Run("p1_4_multibyte_utf8_disjoint_edit_strict_counter", func(t *testing.T) {
+		origInst := "允" + strings.Repeat("A", 400) + "X"
+		cases := []struct {
+			name        string
+			replacement string
+			rejectBad   bool
+		}{
+			{"yun_to_ju", "拒", false},
+			{"yun_to_jin", "禁", false},
+			{"yun_to_emoji", "🔁", false},
+			{"yun_to_emoji_strict_reject", "🔁", true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var invalidSeen atomic.Int32
+				strictCounter := strictUTF8TokenCounter{invalidCount: &invalidSeen, rejectOnBad: tc.rejectBad}
+				target := tc.replacement + strings.Repeat("A", 400) + "Y"
+				plg := &funcBeforeModelPlugin{
+					name: "utf8_editor",
+					fn: func(req *model.Request) {
+						req.Messages[0].Content = target
+					},
+				}
+				a := llmagent.New("utf8-agent", llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}), llmagent.WithInstruction(origInst))
+				r := runner.NewRunner("app", a, runner.WithPlugins(plg))
+				var got *model.ContextWindowUsage
+				evCh, err := r.Run(ctx, "u1", "s-utf8-"+tc.name, model.NewUserMessage("U"),
+					agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(strictCounter),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+					),
+				)
+				require.NoError(t, err)
+				for range evCh {
+				}
+				require.NotNil(t, got)
+				require.Equal(t, int32(0), invalidSeen.Load(), "token counter must never receive invalid UTF-8")
+				require.Equal(t, 403, got.EstimatedTotal)
+				require.Equal(t, 400, got.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+				require.Equal(t, 2, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+				require.Equal(t, 1, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+			})
+		}
+
+		// 计数器报错时的可观察降级：即便输入本身包含非法 UTF-8 导致严格计数器报错，也不静默归零。
+		t.Run("strict_counter_error_fallback_non_zero", func(t *testing.T) {
+			var invalidSeen atomic.Int32
+			strictCounter := strictUTF8TokenCounter{invalidCount: &invalidSeen, rejectOnBad: true}
+			rawBad := string([]byte{0xff, 0xfe}) + strings.Repeat("A", 40)
+			a := llmagent.New("bad-utf8-agent", llmagent.WithModel(&usageTestModel{promptTokens: 50, contextWindow: 8192}), llmagent.WithInstruction(rawBad))
+			r := runner.NewRunner("app", a)
+			var got *model.ContextWindowUsage
+			evCh, err := r.Run(ctx, "u1", "s-bad-utf8", model.NewUserMessage("U"),
+				agent.WithContextUsageTracking(
+					agent.WithContextUsageTokenCounter(strictCounter),
+					agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+				),
+			)
+			require.NoError(t, err)
+			for range evCh {
+			}
+			require.NotNil(t, got)
+			require.Greater(t, invalidSeen.Load(), int32(0))
+			require.Greater(t, got.Categories[model.ContextCategorySystemPrompt].EstimatedTokens, 0)
+		})
+	})
+
+	// P2-1：100 次（及 200 次）重复脱敏替换，未改正文全部保留原归属，插件仅计替换后的星号。
+	t.Run("p2_1_redact_100_disjoint_edits", func(t *testing.T) {
+		for _, count := range []int{10, 100, 200} {
+			t.Run(fmt.Sprintf("redact_%d", count), func(t *testing.T) {
+				orig := strings.Repeat("alice public content ", count)
+				redacted := strings.ReplaceAll(orig, "alice", "*")
+				plg := &funcBeforeModelPlugin{
+					name: "pii_redactor",
+					fn: func(req *model.Request) {
+						req.Messages[0].Content = redacted
+					},
+				}
+				a := llmagent.New("redact-agent", llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 16384}), llmagent.WithInstruction(orig))
+				r := runner.NewRunner("app", a, runner.WithPlugins(plg))
+				var got *model.ContextWindowUsage
+				evCh, err := r.Run(ctx, "u1", fmt.Sprintf("s-redact-%d", count), model.NewUserMessage("U"),
+					agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(counter),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+					),
+				)
+				require.NoError(t, err)
+				for range evCh {
+				}
+				require.NotNil(t, got)
+				require.Equal(t, count*17+1, got.EstimatedTotal)
+				require.Equal(t, count, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+				require.Equal(t, count*16, got.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+				require.Equal(t, 1, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+			})
+		}
+	})
+
+	// P2-2：指针型工具动态生成 Declaration（每次变更截止时间）在 GlobalInstruction 运行后仍归属 function_tools。
+	t.Run("p2_2_pointer_tool_dynamic_decl_with_global_instruction", func(t *testing.T) {
+		orderTool := &dynamicDeadlineOrderTool{name: "query_orders"}
+		a := llmagent.New(
+			"dyn-decl-agent",
+			llmagent.WithModel(&usageTestModel{promptTokens: 200, contextWindow: 8192}),
+			llmagent.WithTools([]tool.Tool{orderTool}),
+		)
+		r := runner.NewRunner("app", a, runner.WithPlugins(plugin.NewGlobalInstruction("Always follow rules.")))
+		var got *model.ContextWindowUsage
+		evCh, err := r.Run(ctx, "u1", "s-dyn-decl", model.NewUserMessage("check order"),
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(counter),
+				agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+			),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.NotNil(t, got)
+		require.Greater(t, segmentTokensBySource(got, "function_tools"), 0)
+		require.Equal(t, 0, segmentTokensBySource(got, "plugin_tools"))
+		require.Equal(t, 0, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	})
+
+	// P2-3：模型主动上报非 nil 空工具表后，旧工具 Schema 不再参与估算和按比例校准（direct / failover / hedge / failover+tailor）。
+	t.Run("p2_3_actual_tools_empty_map_report", func(t *testing.T) {
+		bigTool := function.NewFunctionTool(
+			func(_ context.Context, in struct {
+				Query string `json:"query"`
+			}) (string, error) {
+				return in.Query, nil
+			},
+			function.WithName("large_schema_tool"),
+			function.WithDescription(strings.Repeat("D", 950)),
+		)
+
+		buildCases := func() []struct {
+			name      string
+			mdl       model.Model
+			dropTools bool
+			tailored  bool
+		} {
+			makeLeaf := func(drop bool, headOut int) model.Model {
+				return &actualToolsReportModel{
+					name:          "actual-tools-leaf",
+					contextWindow: 4096,
+					dropTools:     drop,
+					headOutMax:    headOut,
+					promptTokens:  24,
+					counter:       counter,
+				}
+			}
+			foDrop, err := failover.New(failover.WithCandidates(
+				&exactEchoPromptTokensModel{name: "p-fail", contextWindow: 16384, fail: true},
+				makeLeaf(true, 0),
+			))
+			require.NoError(t, err)
+			hgDrop, err := hedge.New(hedge.WithCandidates(makeLeaf(true, 0)))
+			require.NoError(t, err)
+			foDropTailor, err := failover.New(failover.WithCandidates(
+				&exactEchoPromptTokensModel{name: "p-fail", contextWindow: 16384, fail: true},
+				makeLeaf(true, 20),
+			))
+			require.NoError(t, err)
+			return []struct {
+				name      string
+				mdl       model.Model
+				dropTools bool
+				tailored  bool
+			}{
+				{"direct_drop", makeLeaf(true, 0), true, false},
+				{"failover_drop", foDrop, true, false},
+				{"hedge_drop", hgDrop, true, false},
+				{"failover_drop_and_tailor", foDropTailor, true, true},
+				{"direct_keep_control", makeLeaf(false, 0), false, false},
+			}
+		}
+
+		for _, tc := range buildCases() {
+			t.Run(tc.name, func(t *testing.T) {
+				a := llmagent.New(
+					"actual-tools-agent",
+					llmagent.WithModel(tc.mdl),
+					llmagent.WithInstruction("TenCharSys"),
+					llmagent.WithTools([]tool.Tool{bigTool}),
+				)
+				r := runner.NewRunner("app", a)
+				var got *model.ContextWindowUsage
+				runOpts := []agent.RunOption{
+					agent.WithContextUsageTracking(
+						agent.WithContextUsageTokenCounter(counter),
+						agent.WithContextUsageCalibrationMode(model.CalibrationModeProportional),
+						agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u }),
+					),
+				}
+				if tc.tailored {
+					runOpts = append(runOpts, agent.WithMessages([]model.Message{
+						model.NewUserMessage(strings.Repeat("H", 100)),
+						model.NewAssistantMessage(strings.Repeat("A", 100)),
+						model.NewUserMessage("TenCharUsr"),
+					}))
+				}
+				evCh, err := r.Run(ctx, "u1", "s-tools-"+tc.name, model.NewUserMessage("TenCharUsr"), runOpts...)
+				require.NoError(t, err)
+				for range evCh {
+				}
+				require.NotNil(t, got)
+				require.Equal(t, tc.tailored, got.Tailored)
+				if tc.dropTools {
+					require.Equal(t, 0, got.Categories[model.ContextCategoryToolDefinitions].EstimatedTokens)
+					require.Equal(t, 0, got.Categories[model.ContextCategoryToolDefinitions].CalibratedTokens)
+					require.Equal(t, 24, got.UsedTokens)
+					calSum := 0
+					for _, seg := range got.Segments {
+						calSum += seg.CalibratedTokens
+					}
+					require.Equal(t, 24, calSum)
+				} else {
+					require.Greater(t, got.Categories[model.ContextCategoryToolDefinitions].EstimatedTokens, 900)
+				}
+			})
+		}
+	})
+
+	// P2-4：RunOptions.ContextUsage 指针化后尺寸保持在 576B 分配档内，且 Clone / View 配置互相隔离。
+	t.Run("p2_4_struct_sizes_and_config_isolation", func(t *testing.T) {
+		require.LessOrEqual(t, unsafe.Sizeof(agent.RunOptions{}), uintptr(576))
+		require.LessOrEqual(t, unsafe.Sizeof(agent.Invocation{}), uintptr(1152))
+
+		inv := agent.NewInvocation(agent.WithInvocationRunOptions(agent.NewRunOptions(
+			agent.WithContextUsageTracking(agent.WithContextUsageEmitEvent(true)),
+		)))
+		cloned := inv.Clone()
+		viewed := inv.View()
+		require.NotNil(t, inv.RunOptions.ContextUsage)
+		require.NotNil(t, cloned.RunOptions.ContextUsage)
+		require.NotNil(t, viewed.RunOptions.ContextUsage)
+		require.NotSame(t, inv.RunOptions.ContextUsage, cloned.RunOptions.ContextUsage)
+		require.NotSame(t, inv.RunOptions.ContextUsage, viewed.RunOptions.ContextUsage)
+		cloned.RunOptions.ContextUsage.EmitEvent = false
+		require.True(t, inv.RunOptions.ContextUsage.EmitEvent)
+		require.True(t, viewed.RunOptions.ContextUsage.EmitEvent)
+
+		// 验证 JSON 校验用的 encoding/json 导入，且关闭态 RunOptions.ContextUsage 为 nil。
+		offOpts := agent.NewRunOptions()
+		require.Nil(t, offOpts.ContextUsage)
+		raw, err := json.Marshal(model.ContextWindowUsage{ContextWindow: 8192})
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "8192")
+	})
+}
+
+func BenchmarkContextUsageOff_NewRunOptions(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = agent.NewRunOptions(agent.WithAppName("app"))
+	}
+}
+
+func BenchmarkContextUsageOff_NewInvocation(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = agent.NewInvocation()
+	}
+}
+
+func BenchmarkContextUsageOff_RunnerRun(b *testing.B) {
+	ctx := context.Background()
+	mdl := &usageTestModel{promptTokens: 10, contextWindow: 8192}
+	a := llmagent.New("bench-agent", llmagent.WithModel(mdl), llmagent.WithInstruction("be helpful"))
+	r := runner.NewRunner("app", a)
+	msg := model.NewUserMessage("hi")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		evCh, err := r.Run(ctx, "u1", fmt.Sprintf("s-%d", i), msg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for range evCh {
+		}
+	}
+}
+
+func BenchmarkContextUsageOff_RunnerRunWithGlobalInstruction(b *testing.B) {
+	ctx := context.Background()
+	mdl := &usageTestModel{promptTokens: 10, contextWindow: 8192}
+	a := llmagent.New("bench-agent", llmagent.WithModel(mdl), llmagent.WithInstruction("be helpful"))
+	r := runner.NewRunner("app", a, runner.WithPlugins(plugin.NewGlobalInstruction("global rule")))
+	msg := model.NewUserMessage("hi")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		evCh, err := r.Run(ctx, "u1", fmt.Sprintf("s-%d", i), msg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for range evCh {
+		}
+	}
+}
+
+type benchIterModel struct{}
+
+func (m *benchIterModel) Info() model.Info { return model.Info{Name: "bench-iter", ContextWindow: 8192} }
+
+func (m *benchIterModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("ok")}}}
+	close(ch)
+	return ch, nil
+}
+
+func (m *benchIterModel) GenerateContentIter(_ context.Context, _ *model.Request) (model.Seq[*model.Response], error) {
+	return func(yield func(*model.Response) bool) {
+		yield(&model.Response{Done: true, Choices: []model.Choice{{Message: model.NewAssistantMessage("ok")}}})
+	}, nil
+}
+
+func BenchmarkContextUsageOff_Wrappers(b *testing.B) {
+	ctx := context.Background()
+	req := &model.Request{Messages: []model.Message{model.NewUserMessage("hi")}}
+	chModel := &usageTestModel{promptTokens: 10, contextWindow: 8192}
+	iterModel := &benchIterModel{}
+
+	foChan, _ := failover.New(failover.WithCandidates(chModel))
+	hgChan, _ := hedge.New(hedge.WithCandidates(chModel))
+	foIter, _ := failover.New(failover.WithCandidates(iterModel))
+	hgIter, _ := hedge.New(hedge.WithCandidates(iterModel))
+
+	for _, tc := range []struct {
+		name string
+		mdl  model.IterModel
+	}{
+		{"channel_failover", foChan.(model.IterModel)},
+		{"channel_hedge", hgChan.(model.IterModel)},
+		{"iter_failover", foIter.(model.IterModel)},
+		{"iter_hedge", hgIter.(model.IterModel)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				seq, err := tc.mdl.GenerateContentIter(ctx, req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				seq(func(*model.Response) bool { return true })
+			}
+		})
+	}
+}

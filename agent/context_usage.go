@@ -98,8 +98,18 @@ func WithContextUsageBeforeModelCallback(enable bool) ContextUsageOption {
 // WithContextUsageTracking 为本次 Run 开启上下文窗口占用追踪。
 func WithContextUsageTracking(opts ...ContextUsageOption) RunOption {
 	return func(runOpts *RunOptions) {
-		runOpts.ContextUsage = NewContextUsageConfig(opts...)
+		cfg := NewContextUsageConfig(opts...)
+		runOpts.ContextUsage = &cfg
 	}
+}
+
+// ContextUsageConfigFromRunOptions 安全读取 RunOptions 中的上下文用量追踪配置；
+// 未开启（指针为 nil）时零分配返回零值配置。
+func ContextUsageConfigFromRunOptions(opts *RunOptions) ContextUsageConfig {
+	if opts == nil || opts.ContextUsage == nil {
+		return ContextUsageConfig{}
+	}
+	return *opts.ContextUsage
 }
 
 // MergeContextUsageConfig 合并 Agent 级默认配置与单次 Run 级覆盖配置。

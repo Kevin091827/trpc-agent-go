@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -34,6 +35,9 @@ type hedgeModel struct {
 type actualCallCapture struct {
 	mu           sync.Mutex
 	candidateReq *model.Request
+	isIter       bool
+	chanClosed   bool
+	reportedReq  bool
 	model        model.Model
 	req          *model.Request
 }
@@ -46,12 +50,37 @@ func freezeActualRequest(req *model.Request) *model.Request {
 	if req == nil {
 		return nil
 	}
-	return &model.Request{
+	frozen := &model.Request{
 		Messages: model.CloneMessagesSnapshot(req.Messages),
 	}
+	if req.Tools != nil {
+		frozen.Tools = make(map[string]tool.Tool, len(req.Tools))
+		for name, t := range req.Tools {
+			frozen.Tools[name] = t
+		}
+	}
+	return frozen
 }
 
-// capture 在嵌套包装模型上报获胜候选时立即冻结不可变消息快照。
+func sameModelRef(a, b model.Model) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() {
+		return false
+	}
+	if va.Kind() == reflect.Pointer {
+		return va.Pointer() == vb.Pointer()
+	}
+	if va.Comparable() && vb.Comparable() {
+		return a == b
+	}
+	return a.Info() == b.Info()
+}
+
+// capture 在嵌套包装模型或主动上报模型回调时立即冻结不可变请求快照（含 Messages 与 Tools）。
+// 允许同一获胜模型先上报模型信息、待其异步 channel 正常关闭后再补交冻结请求。
 func (c *actualCallCapture) capture(m model.Model, req *model.Request) {
 	if c == nil || m == nil {
 		return
@@ -61,18 +90,37 @@ func (c *actualCallCapture) capture(m model.Model, req *model.Request) {
 	if c.model == nil {
 		c.model = m
 		c.req = frozen
+	} else if sameModelRef(c.model, m) && c.req == nil && frozen != nil {
+		c.req = frozen
 	}
 	c.mu.Unlock()
 }
 
-// freezeIfUnset 在候选协程首次产生有效响应的 yield 内同步冻结请求快照，
-// 保证在候选迭代器的 defer 恢复请求之前且在跨协程发送事件之前完成读取。
-func (c *actualCallCapture) freezeIfUnset(fallbackModel model.Model) {
+func (c *actualCallCapture) markChannelClosed() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.chanClosed = true
+	c.mu.Unlock()
+}
+
+// onFirstWinningChunk 在候选协程首次产生有效响应的 yield 内记录获胜候选：
+//   - 若候选已通过 ReportActualCall 主动上报，直接沿用；
+//   - 若候选为同步 IterModel，在 yield 内（早于迭代器 defer 恢复）同步冻结 candidateReq；
+//   - 若候选为未主动上报的异步 channel 模型，此时 channel 尚未关闭，只记录模型不碰可变 candidateReq。
+func (c *actualCallCapture) onFirstWinningChunk(fallbackModel model.Model) {
 	if c == nil || fallbackModel == nil {
 		return
 	}
 	c.mu.Lock()
 	alreadySet := c.model != nil
+	isIter := c.isIter
+	if !alreadySet && !isIter {
+		c.model = fallbackModel
+		c.mu.Unlock()
+		return
+	}
 	c.mu.Unlock()
 	if alreadySet {
 		return
@@ -86,13 +134,53 @@ func (c *actualCallCapture) freezeIfUnset(fallbackModel model.Model) {
 	c.mu.Unlock()
 }
 
-// get 在协调协程中读取已冻结的不可变候选模型与消息快照，不触碰可变原始请求。
-func (c *actualCallCapture) get() (model.Model, *model.Request) {
+// freezeAfterCloseIfReady 仅在异步 channel 候选正常关闭（已建立 happens-before 边界）且尚未冻结请求时，
+// 安全读取 candidateReq 并写入 c.req，随后才向协调协程发送 finished 事件。
+func (c *actualCallCapture) freezeAfterCloseIfReady(fallbackModel model.Model) {
+	if c == nil || fallbackModel == nil {
+		return
+	}
+	c.mu.Lock()
+	needFreeze := !c.isIter && c.chanClosed && c.req == nil
+	c.mu.Unlock()
+	if !needFreeze {
+		return
+	}
+	frozen := freezeActualRequest(c.candidateReq)
+	c.mu.Lock()
+	if c.model == nil {
+		c.model = fallbackModel
+	}
+	if c.req == nil {
+		c.req = frozen
+	}
+	c.mu.Unlock()
+}
+
+// consumeInitialReport 在协调协程选定获胜者时读取模型与已就绪的快照，并标记请求是否已上报。
+func (c *actualCallCapture) consumeInitialReport() (model.Model, *model.Request) {
 	if c == nil {
 		return nil, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.req != nil {
+		c.reportedReq = true
+	}
+	return c.model, c.req
+}
+
+// consumeLateReport 在获胜者流正常结束（finished）后，若首帧时请求尚未就绪，则补报已冻结的不可变快照。
+func (c *actualCallCapture) consumeLateReport() (model.Model, *model.Request) {
+	if c == nil {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reportedReq || c.model == nil || c.req == nil {
+		return nil, nil
+	}
+	c.reportedReq = true
 	return c.model, c.req
 }
 
@@ -336,7 +424,7 @@ func (r *hedgeRun) handleEvent(event attemptEvent) bool {
 			r.winnerIndex = event.index
 			if r.tracker != nil && event.index >= 0 && event.index < len(r.tracker.captures) {
 				if cap := r.tracker.captures[event.index]; cap != nil {
-					if winnerModel, winnerReq := cap.get(); winnerModel != nil {
+					if winnerModel, winnerReq := cap.consumeInitialReport(); winnerModel != nil {
 						model.ReportActualCall(r.ctx, winnerModel, winnerReq)
 					}
 				}
@@ -368,6 +456,13 @@ func (r *hedgeRun) handleEvent(event attemptEvent) bool {
 		}
 		r.cancel()
 		return true
+	}
+	if event.finished && r.tracker != nil && event.index >= 0 && event.index < len(r.tracker.captures) {
+		if cap := r.tracker.captures[event.index]; cap != nil {
+			if winnerModel, winnerReq := cap.consumeLateReport(); winnerModel != nil && winnerReq != nil {
+				model.ReportActualCall(r.ctx, winnerModel, winnerReq)
+			}
+		}
 	}
 	return event.failure != nil || event.finished
 }
@@ -407,16 +502,26 @@ func (r *hedgeRun) launchAttempt(index int) {
 	}
 	attemptCtx, attemptCancel := context.WithCancel(r.ctx)
 	// 仅在上游开启上下文用量统计时注入隔离回调，关闭态保持零额外分配与零结构体膨胀。
-	var capture *actualCallCapture
+	var (
+		capture *actualCallCapture
+		seq     model.Seq[*model.Response]
+	)
 	if r.tracker != nil {
 		capture = &actualCallCapture{candidateReq: candidateRequest}
 		attemptCtx = model.WithActualCallReporter(attemptCtx, capture.capture)
+		seq, err = sequenceForCandidateTracked(
+			attemptCtx,
+			candidate,
+			candidateRequest,
+			capture,
+		)
+	} else {
+		seq, err = sequenceForCandidate(
+			attemptCtx,
+			candidate,
+			candidateRequest,
+		)
 	}
-	seq, err := sequenceForCandidate(
-		attemptCtx,
-		candidate,
-		candidateRequest,
-	)
 	if err != nil {
 		attemptCancel()
 		r.failures = appendFailure(
@@ -532,8 +637,8 @@ func runAttemptTracked(
 		cloned := resp.Clone()
 		if isWinningResponse(cloned) {
 			if !sawMeaningful && capture != nil {
-				// 在候选协程的 yield 内部（早于迭代器 defer 恢复及事件发送）冻结不可变请求快照。
-				capture.freezeIfUnset(activeAttempt.candidate)
+				// 同步 IterModel 在 yield 内冻结快照；未主动上报的 channel 模型只记模型名，待通道关闭后再冻结。
+				capture.onFirstWinningChunk(activeAttempt.candidate)
 			}
 			sawMeaningful = true
 		}
@@ -553,6 +658,10 @@ func runAttemptTracked(
 		}
 		return false
 	})
+	if capture != nil && sawMeaningful && terminalFailure == nil && ctx.Err() == nil {
+		// 仅在 responseChan 正常关闭后冻结快照，且早于发送 finished 事件，保证与协调协程建立 happens-before 边界。
+		capture.freezeAfterCloseIfReady(activeAttempt.candidate)
+	}
 	finishAttempt(ctx, activeAttempt, sawMeaningful, terminalFailure, eventChan)
 }
 
@@ -664,6 +773,48 @@ func sequenceForCandidate(
 				return
 			case response, ok := <-responseChan:
 				if !ok {
+					return
+				}
+				if !yield(response) {
+					return
+				}
+			}
+		}
+	}, nil
+}
+
+func sequenceForCandidateTracked(
+	ctx context.Context,
+	candidate model.Model,
+	request *model.Request,
+	capture *actualCallCapture,
+) (model.Seq[*model.Response], error) {
+	if iterModel, ok := candidate.(model.IterModel); ok {
+		capture.isIter = true
+		seq, err := iterModel.GenerateContentIter(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		if seq == nil {
+			return nil, fmt.Errorf("candidate model %q returned nil response sequence", candidate.Info().Name)
+		}
+		return seq, nil
+	}
+	responseChan, err := candidate.GenerateContent(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if responseChan == nil {
+		return nil, fmt.Errorf("candidate model %q returned nil response channel", candidate.Info().Name)
+	}
+	return func(yield func(*model.Response) bool) {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case response, ok := <-responseChan:
+				if !ok {
+					capture.markChannelClosed()
 					return
 				}
 				if !yield(response) {

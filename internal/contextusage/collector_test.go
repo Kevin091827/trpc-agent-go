@@ -46,7 +46,7 @@ func TestCollector_CheckpointRestoreAndToolClassification(t *testing.T) {
 			),
 		)),
 	)
-	collector := contextusage.Attach(inv, inv.RunOptions.ContextUsage, 1)
+	collector := contextusage.Attach(inv, agent.ContextUsageConfigFromRunOptions(&inv.RunOptions), 1)
 	require.NotNil(t, collector)
 	defer contextusage.Detach(inv)
 
@@ -171,7 +171,7 @@ func TestCollector_RecordPluginDelta_ExactAppendPrependMiddleUTF8(t *testing.T) 
 			),
 		)),
 	)
-	collector := contextusage.Attach(inv, inv.RunOptions.ContextUsage, 1)
+	collector := contextusage.Attach(inv, agent.ContextUsageConfigFromRunOptions(&inv.RunOptions), 1)
 	defer contextusage.Detach(inv)
 
 	req := &model.Request{
@@ -213,7 +213,7 @@ func TestCollector_SkillToolResultInjection_NoDoubleDeduction(t *testing.T) {
 			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter)),
 		)),
 	)
-	collector := contextusage.Attach(inv, inv.RunOptions.ContextUsage, 1)
+	collector := contextusage.Attach(inv, agent.ContextUsageConfigFromRunOptions(&inv.RunOptions), 1)
 	defer contextusage.Detach(inv)
 
 	// 模拟 ContentRequestProcessor 记录未包含 Skill 正文的 200-rune 历史消息。
@@ -254,7 +254,7 @@ func TestCollector_TailoringRecompute_EqualLengthAndDroppedSources(t *testing.T)
 			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter)),
 		)),
 	)
-	collector := contextusage.Attach(inv, inv.RunOptions.ContextUsage, 1)
+	collector := contextusage.Attach(inv, agent.ContextUsageConfigFromRunOptions(&inv.RunOptions), 1)
 	defer contextusage.Detach(inv)
 
 	userSummary := "[Summary] prev context"
@@ -303,7 +303,7 @@ func TestCollector_TailoringRecompute_EqualLengthAndDroppedSources(t *testing.T)
 			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter)),
 		)),
 	)
-	c2 := contextusage.Attach(inv2, inv2.RunOptions.ContextUsage, 1)
+	c2 := contextusage.Attach(inv2, agent.ContextUsageConfigFromRunOptions(&inv2.RunOptions), 1)
 	defer contextusage.Detach(inv2)
 	c2.RecordMessages(model.ContextCategoryConversation, "history", "", []model.Message{model.NewUserMessage("abcd")})
 	req2 := &model.Request{Messages: []model.Message{model.NewUserMessage("abcd")}}

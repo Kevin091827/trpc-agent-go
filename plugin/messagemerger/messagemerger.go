@@ -14,6 +14,8 @@ package messagemerger
 import (
 	"context"
 
+	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/internal/contextusage"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 )
@@ -54,15 +56,35 @@ func (p *messageMergerPlugin) Register(r *plugin.Registry) {
 }
 
 func (p *messageMergerPlugin) beforeModel(
-	_ context.Context,
+	ctx context.Context,
 	args *model.BeforeModelArgs,
 ) (*model.BeforeModelResult, error) {
 	if p == nil || args == nil || args.Request == nil {
 		return nil, nil
 	}
-	args.Request.Messages = mergeConsecutiveMessages(
-		args.Request.Messages,
+	var collector *contextusage.Collector
+	if inv, ok := agent.InvocationFromContext(ctx); ok && inv != nil {
+		collector = contextusage.FromInvocation(inv)
+	}
+	if collector == nil {
+		args.Request.Messages = mergeConsecutiveMessages(
+			args.Request.Messages,
+			p.separator,
+		)
+		return nil, nil
+	}
+	beforeMsgs := args.Request.Messages
+	merged, groups := mergeConsecutiveMessagesWithGroups(
+		beforeMsgs,
 		p.separator,
+	)
+	args.Request.Messages = merged
+	collector.RecordMergeConsecutiveMessages(
+		p.name,
+		beforeMsgs,
+		groups,
+		p.separator,
+		merged,
 	)
 	return nil, nil
 }

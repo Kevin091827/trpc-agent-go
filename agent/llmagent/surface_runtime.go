@@ -262,7 +262,10 @@ func (a *LLMAgent) InvocationToolSurface(
 	// 随工具去重快照一并记录胜出的扩展工具来源，关闭态保持零额外分配。
 	collectOrigins := inv != nil && len(options.extensionToolOrigins) > 0 &&
 		(inv.ContextUsageCollector() != nil ||
-			agent.MergeContextUsageConfig(options.ContextUsage, inv.RunOptions.ContextUsage).Enabled)
+			agent.MergeContextUsageConfig(
+				options.ContextUsage,
+				agent.ContextUsageConfigFromRunOptions(&inv.RunOptions),
+			).Enabled)
 	allTools, selectedOrigins := appendExtensionToolsWithOrigins(allTools, &options, collectOrigins)
 	if collectOrigins {
 		contextusage.SetSelectedExtensionToolMetadata(inv, selectedOrigins)
