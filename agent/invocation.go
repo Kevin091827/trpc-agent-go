@@ -1458,6 +1458,9 @@ type RunOptions struct {
 	// When nil, text repair is disabled by default.
 	ToolCallTextRepairEnabled *bool
 
+	// contextUsage is immutable and shared by child invocations.
+	contextUsage *contextUsageConfig
+
 	// runControlConfig stores internal event and buffering controls.
 	runControlConfig runControlConfig
 }

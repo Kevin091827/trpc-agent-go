@@ -1,0 +1,70 @@
+//
+// Tencent is pleased to support the open source community by making trpc-agent-go available.
+//
+// Copyright (C) 2027 Tencent.  All rights reserved.
+//
+// trpc-agent-go is licensed under the Apache License Version 2.0.
+//
+//
+
+package model
+
+// ContextUsageSource identifies the source of [ContextWindowUsage.UsedTokens].
+type ContextUsageSource string
+
+const (
+	// ContextUsageSourceReported uses the model's input token counts.
+	ContextUsageSourceReported ContextUsageSource = "reported"
+	// ContextUsageSourceEstimated uses the local request estimate.
+	ContextUsageSourceEstimated ContextUsageSource = "estimated"
+	// ContextUsageSourceUnknown means neither count was available.
+	ContextUsageSourceUnknown ContextUsageSource = "unknown"
+)
+
+// ContextWindowUsage describes the input of one model call. It excludes
+// completion tokens and contains no request messages or tool schemas.
+type ContextWindowUsage struct {
+	// InvocationID identifies the agent invocation that made the call.
+	InvocationID string
+	// AgentName identifies the calling agent.
+	AgentName string
+	// CallIndex is the one-based call number within this invocation.
+	CallIndex int
+	// ModelName is the selected model's name, before any internal routing.
+	ModelName string
+	// ContextWindow is the input and output token limit, or zero if unknown.
+	ContextWindow int
+	// Estimate is computed after BeforeModel and before any adapter-side
+	// tailoring. It is nil if estimation failed. Its parts remain estimates
+	// even when Source is ContextUsageSourceReported.
+	Estimate *RequestTokenEstimate
+	// PromptTokens is the model's original prompt count, or zero if absent.
+	// Streams use the last positive input count from a non-partial response,
+	// falling back to the last positive count from a partial response.
+	PromptTokens int
+	// UsedTokens includes cache reads and writes when the model explicitly
+	// excludes them from PromptTokens. It falls back to Estimate.TotalTokens()
+	// when no positive input count is reported, or zero if both are missing.
+	UsedTokens int
+	// Source distinguishes a reported count from an estimate or missing data.
+	Source ContextUsageSource
+}
+
+// UsageRatio returns UsedTokens divided by ContextWindow, or zero for an
+// unknown window. Ratios above one are preserved for oversized requests.
+func (u ContextWindowUsage) UsageRatio() float64 {
+	if u.ContextWindow <= 0 {
+		return 0
+	}
+	return float64(u.UsedTokens) / float64(u.ContextWindow)
+}
+
+// EstimationDelta returns reported input tokens minus the local estimate.
+// A positive value indicates an underestimate. The second result is false
+// when either count is unavailable.
+func (u ContextWindowUsage) EstimationDelta() (int, bool) {
+	if u.Source != ContextUsageSourceReported || u.Estimate == nil {
+		return 0, false
+	}
+	return u.UsedTokens - u.Estimate.TotalTokens(), true
+}

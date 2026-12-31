@@ -2929,6 +2929,7 @@ func (f *Flow) callLLM(
 		),
 	)
 	ctx, tailoringObserver := f.observeSummaryTokenTailoring(ctx, invocation)
+	usage := newContextUsageTracker(ctx, invocation, llmRequest, callModel)
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
 		// generateContentSeq failed before returning a seq. Report once
@@ -2956,6 +2957,9 @@ func (f *Flow) callLLM(
 		})
 	} else {
 		seq = withResponseSeqFinalizer(seq, reportInjection)
+	}
+	if usage != nil {
+		seq = usage.observe(ctx, seq)
 	}
 	return ctx, seq, true, nil
 }
