@@ -646,10 +646,9 @@ func (f *Flow) processStreamingResponses(
 		metricsInvocation = currentInvocation
 	}
 	var tracker *itelemetry.ChatMetricsTracker
-	var timingInfo *model.TimingInfo
 	var partialUsageState responseusage.PartialState
 	if metricsInvocation != nil {
-		timingInfo = responseUsageTimingInfo(currentInvocation)
+		timingInfo := responseUsageTimingInfo(currentInvocation)
 		tracker = itelemetry.NewChatMetricsTracker(
 			ctx,
 			metricsInvocation,
@@ -661,147 +660,243 @@ func (f *Flow) processStreamingResponses(
 		defer tracker.RecordMetrics()()
 	}
 
+	// 未开启上下文用量统计时走零额外分配快路径（不分配任何额外闭包或暂存状态）。
+	collector := contextusage.FromInvocation(invocation)
+	if collector == nil && currentInvocation != invocation {
+		collector = contextusage.FromInvocation(currentInvocation)
+	}
+	if collector == nil {
+		responseSeq(func(response *model.Response) bool {
+			var ev *event.Event
+			var keepGoing bool
+			ctx, currentInvocation, ev, err, keepGoing = f.handleOneStreamingResponse(
+				ctx,
+				invocation,
+				observabilityInvocation,
+				currentInvocation,
+				llmRequest,
+				response,
+				nil,
+				eventChan,
+				span,
+				startedSpan,
+				tracker,
+				&partialUsageState,
+			)
+			if ev != nil {
+				lastEvent = ev
+			}
+			return keepGoing
+		})
+		if err != nil {
+			return nil, err
+		}
+		return lastEvent, nil
+	}
+
+	return f.processStreamingResponsesWithContextUsage(
+		ctx,
+		invocation,
+		observabilityInvocation,
+		currentInvocation,
+		llmRequest,
+		responseSeq,
+		eventChan,
+		span,
+		startedSpan,
+		tracker,
+		&partialUsageState,
+		collector,
+	)
+}
+
+func (f *Flow) handleOneStreamingResponse(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	observabilityInvocation *agent.Invocation,
+	currentInvocation *agent.Invocation,
+	llmRequest *model.Request,
+	response *model.Response,
+	attachedUsage *model.ContextWindowUsage,
+	eventChan chan<- *event.Event,
+	span oteltrace.Span,
+	startedSpan bool,
+	tracker *itelemetry.ChatMetricsTracker,
+	partialUsageState *responseusage.PartialState,
+) (context.Context, *agent.Invocation, *event.Event, error, bool) {
+	currentInvocation = invocationFromContextOrDefault(
+		ctx,
+		currentInvocation,
+	)
+	timingInfo := responseUsageTimingInfo(currentInvocation)
+	if tracker != nil {
+		tracker.SetInvocationState(
+			metricsInvocationForCurrent(
+				currentInvocation,
+				observabilityInvocation,
+			),
+			timingInfo,
+		)
+	}
+	trackModelResponseTelemetry(
+		response,
+		tracker,
+	)
+	callbackTimingAttachment := responseusage.AttachTimingForCallback(
+		response,
+		timingInfo,
+		partialUsageState,
+	)
+	eventInvocation := invocation
+	if eventInvocation == nil {
+		eventInvocation = currentInvocation
+	}
+	// Handle after model callbacks.
+	updatedCtx, customResp, cbErr := f.handleAfterModelCallbacks(
+		ctx,
+		eventInvocation,
+		currentInvocation,
+		llmRequest,
+		response,
+		eventChan,
+	)
+	if cbErr != nil {
+		return ctx, currentInvocation, nil, cbErr, false
+	}
+	ctx = updatedCtx
+	responseReplaced := customResp != nil
+	if responseReplaced {
+		callbackTimingAttachment.Restore()
+		response = customResp
+	}
+	currentInvocation = invocationFromContextOrDefault(
+		ctx,
+		currentInvocation,
+	)
+	timingInfo = responseUsageTimingInfo(currentInvocation)
+	if tracker != nil {
+		tracker.SetInvocationState(
+			metricsInvocationForCurrent(
+				currentInvocation,
+				observabilityInvocation,
+			),
+			timingInfo,
+		)
+	}
+	if !responseReplaced {
+		callbackTimingAttachment.RestoreIfTimingInfoChanged(timingInfo)
+	}
+	responseusage.AttachTiming(response, timingInfo, partialUsageState)
+	// Repair tool call arguments in place when needed.
+	if currentInvocation != nil &&
+		jsonrepair.IsToolCallArgumentsJSONRepairEnabled(currentInvocation) {
+		jsonrepair.RepairResponseToolCallArgumentsInPlace(ctx, response)
+	}
+	// 4. Create and send LLM response using the clean constructor.
+	llmResponseEvent := f.createLLMResponseEvent(
+		eventInvocation,
+		currentInvocation,
+		response,
+		llmRequest,
+	)
+	if attachedUsage != nil {
+		if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
+			collector.Config().EmitEvent {
+			if extErr := event.SetExtension(
+				llmResponseEvent,
+				event.ContextUsageExtensionKey,
+				attachedUsage,
+			); extErr != nil {
+				log.WarnfContext(
+					ctx,
+					"Failed to attach context usage extension to event: %v",
+					extErr,
+				)
+			}
+		}
+	}
+	agent.EmitEvent(ctx, eventInvocation, eventChan, llmResponseEvent)
+	if tracker != nil {
+		tracker.SetLastEvent(llmResponseEvent)
+	}
+	// 5. Check context cancellation.
+	if err := agent.CheckContextCancelled(ctx); err != nil {
+		return ctx, currentInvocation, llmResponseEvent, err, false
+	}
+	// 6. Postprocess response.
+	f.postprocess(
+		ctx,
+		eventInvocation,
+		llmRequest,
+		response,
+		eventChan,
+	)
+	if ctxErr := agent.CheckContextCancelled(ctx); ctxErr != nil {
+		return ctx, currentInvocation, llmResponseEvent, ctxErr, false
+	}
+	var ttfb time.Duration
+	if tracker != nil {
+		ttfb = tracker.FirstTokenTimeDuration()
+	}
+	if startedSpan {
+		itelemetry.TraceChat(span, &itelemetry.TraceChatAttributes{
+			Invocation:       observabilityInvocationForCurrent(eventInvocation, observabilityInvocation),
+			Request:          llmRequest,
+			Response:         response,
+			EventID:          llmResponseEvent.ID,
+			TimeToFirstToken: ttfb,
+		})
+	}
+	return ctx, currentInvocation, llmResponseEvent, nil, true
+}
+
+func (f *Flow) processStreamingResponsesWithContextUsage(
+	ctx context.Context,
+	invocation *agent.Invocation,
+	observabilityInvocation *agent.Invocation,
+	currentInvocation *agent.Invocation,
+	llmRequest *model.Request,
+	responseSeq model.Seq[*model.Response],
+	eventChan chan<- *event.Event,
+	span oteltrace.Span,
+	startedSpan bool,
+	tracker *itelemetry.ChatMetricsTracker,
+	partialUsageState *responseusage.PartialState,
+	collector *contextusage.Collector,
+) (lastEvent *event.Event, err error) {
 	emitOneResponse := func(
 		response *model.Response,
 		attachedUsage *model.ContextWindowUsage,
 	) bool {
-		currentInvocation = invocationFromContextOrDefault(
+		var ev *event.Event
+		var keepGoing bool
+		ctx, currentInvocation, ev, err, keepGoing = f.handleOneStreamingResponse(
 			ctx,
+			invocation,
+			observabilityInvocation,
 			currentInvocation,
-		)
-		timingInfo = responseUsageTimingInfo(currentInvocation)
-		if tracker != nil {
-			tracker.SetInvocationState(
-				metricsInvocationForCurrent(
-					currentInvocation,
-					observabilityInvocation,
-				),
-				timingInfo,
-			)
-		}
-		trackModelResponseTelemetry(
+			llmRequest,
 			response,
+			attachedUsage,
+			eventChan,
+			span,
+			startedSpan,
 			tracker,
+			partialUsageState,
 		)
-		callbackTimingAttachment := responseusage.AttachTimingForCallback(
-			response,
-			timingInfo,
-			&partialUsageState,
-		)
-		eventInvocation := invocation
-		if eventInvocation == nil {
-			eventInvocation = currentInvocation
+		if ev != nil {
+			lastEvent = ev
 		}
-		// Handle after model callbacks.
-		updatedCtx, customResp, cbErr := f.handleAfterModelCallbacks(
-			ctx,
-			eventInvocation,
-			currentInvocation,
-			llmRequest,
-			response,
-			eventChan,
-		)
-		if cbErr != nil {
-			err = cbErr
-			return false
-		}
-		ctx = updatedCtx
-		responseReplaced := customResp != nil
-		if responseReplaced {
-			callbackTimingAttachment.Restore()
-			response = customResp
-		}
-		currentInvocation = invocationFromContextOrDefault(
-			ctx,
-			currentInvocation,
-		)
-		timingInfo = responseUsageTimingInfo(currentInvocation)
-		if tracker != nil {
-			tracker.SetInvocationState(
-				metricsInvocationForCurrent(
-					currentInvocation,
-					observabilityInvocation,
-				),
-				timingInfo,
-			)
-		}
-		if !responseReplaced {
-			callbackTimingAttachment.RestoreIfTimingInfoChanged(timingInfo)
-		}
-		responseusage.AttachTiming(response, timingInfo, &partialUsageState)
-		// Repair tool call arguments in place when needed.
-		if currentInvocation != nil &&
-			jsonrepair.IsToolCallArgumentsJSONRepairEnabled(currentInvocation) {
-			jsonrepair.RepairResponseToolCallArgumentsInPlace(ctx, response)
-		}
-		// 4. Create and send LLM response using the clean constructor.
-		llmResponseEvent := f.createLLMResponseEvent(
-			eventInvocation,
-			currentInvocation,
-			response,
-			llmRequest,
-		)
-		if attachedUsage != nil {
-			if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
-				collector.Config().EmitEvent {
-				if extErr := event.SetExtension(
-					llmResponseEvent,
-					event.ContextUsageExtensionKey,
-					attachedUsage,
-				); extErr != nil {
-					log.WarnfContext(
-						ctx,
-						"Failed to attach context usage extension to event: %v",
-						extErr,
-					)
-				}
-			}
-		}
-		agent.EmitEvent(ctx, eventInvocation, eventChan, llmResponseEvent)
-		lastEvent = llmResponseEvent
-		if tracker != nil {
-			tracker.SetLastEvent(lastEvent)
-		}
-		// 5. Check context cancellation.
-		if err = agent.CheckContextCancelled(ctx); err != nil {
-			return false
-		}
-		// 6. Postprocess response.
-		f.postprocess(
-			ctx,
-			eventInvocation,
-			llmRequest,
-			response,
-			eventChan,
-		)
-		if ctxErr := agent.CheckContextCancelled(ctx); ctxErr != nil {
-			err = ctxErr
-			return false
-		}
-		var ttfb time.Duration
-		if tracker != nil {
-			ttfb = tracker.FirstTokenTimeDuration()
-		}
-		if startedSpan {
-			itelemetry.TraceChat(span, &itelemetry.TraceChatAttributes{
-				Invocation:       observabilityInvocationForCurrent(eventInvocation, observabilityInvocation),
-				Request:          llmRequest,
-				Response:         response,
-				EventID:          llmResponseEvent.ID,
-				TimeToFirstToken: ttfb,
-			})
-		}
-		return true
+		return keepGoing
 	}
 
 	finalizeUsageOnce := func(resp *model.Response) *model.ContextWindowUsage {
+		if collector == nil || collector.IsFinalized() {
+			return nil
+		}
 		eventInvocation := invocation
 		if eventInvocation == nil {
 			eventInvocation = currentInvocation
-		}
-		collector := contextusage.FromInvocation(eventInvocation)
-		if collector == nil || collector.IsFinalized() {
-			return nil
 		}
 		finalized := collector.FinalizeAfterModel(ctx, llmRequest, resp)
 		if finalized == nil {
@@ -818,20 +913,12 @@ func (f *Flow) processStreamingResponses(
 	}
 
 	// 开启上下文用量统计时，对尚未携带真实 PromptTokens 的非分片响应暂存 1 帧，
-	// 以便后续尾帧携带真实 Usage 时优先采纳并统一附加到最终事件；未开启统计时保持零缓冲直通。
+	// 以便后续尾帧携带真实 Usage 时优先采纳并统一附加到最终事件。
 	var pendingNonPartial *model.Response
 	var lateUsageResp *model.Response
-	hasActiveCollector := func() bool {
-		eventInvocation := invocation
-		if eventInvocation == nil {
-			eventInvocation = currentInvocation
-		}
-		c := contextusage.FromInvocation(eventInvocation)
-		return c != nil && !c.IsFinalized()
-	}
 
 	responseSeq(func(response *model.Response) bool {
-		if response == nil || !hasActiveCollector() {
+		if response == nil || collector.IsFinalized() {
 			return emitOneResponse(response, nil)
 		}
 		if response.IsPartial {
@@ -891,8 +978,7 @@ func (f *Flow) processStreamingResponses(
 			if eventInvocation == nil {
 				eventInvocation = currentInvocation
 			}
-			if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
-				collector.Config().EmitEvent {
+			if collector.Config().EmitEvent {
 				diagEv := event.New(
 					flowInvocationID(eventInvocation),
 					flowAgentName(eventInvocation),
