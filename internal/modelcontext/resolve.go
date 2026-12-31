@@ -26,7 +26,12 @@ func ResolveContextWindow(m model.Model) (int, bool) {
 	if m == nil {
 		return 0, false
 	}
-	info := m.Info()
+	return ResolveContextWindowFromInfo(m.Info())
+}
+
+// ResolveContextWindowFromInfo resolves a window using an existing snapshot
+// of the selected model's name and limits.
+func ResolveContextWindowFromInfo(info model.Info) (int, bool) {
 	if info.ContextWindow > 0 {
 		return info.ContextWindow, true
 	}
