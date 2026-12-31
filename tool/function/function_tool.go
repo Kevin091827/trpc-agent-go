@@ -230,13 +230,10 @@ func (ft *FunctionTool[I, O]) Declaration() *tool.Declaration {
 	}
 }
 
-// ToolMetadata 返回函数工具的来源元数据；未显式配置时默认为 tool.SourceFunction。
+// ToolMetadata 返回函数工具显式配置的来源元数据；未显式配置时返回零值，
+// 便于扩展/插件/外部注册来源优先归类，最终默认回退为 function_tools。
 func (ft *FunctionTool[I, O]) ToolMetadata() tool.ToolMetadata {
-	meta := ft.metadata
-	if meta.Source == "" {
-		meta.Source = tool.SourceFunction
-	}
-	return meta
+	return ft.metadata
 }
 
 // StreamableFunctionTool implements the CallableTool interface for executing functions
@@ -362,13 +359,9 @@ func (t *StreamableFunctionTool[I, O]) SkipSummarization() bool {
 	return t.skipSummarization
 }
 
-// ToolMetadata 返回流式函数工具的来源元数据；未显式配置时默认为 tool.SourceFunction。
+// ToolMetadata 返回流式函数工具显式配置的来源元数据；未显式配置时返回零值。
 func (t *StreamableFunctionTool[I, O]) ToolMetadata() tool.ToolMetadata {
-	meta := t.metadata
-	if meta.Source == "" {
-		meta.Source = tool.SourceFunction
-	}
-	return meta
+	return t.metadata
 }
 
 type unmarshaler interface {

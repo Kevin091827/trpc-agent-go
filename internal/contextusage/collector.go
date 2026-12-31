@@ -58,17 +58,35 @@ type trackedUserSummary struct {
 	tokens int
 }
 
+type trackedNonSysMessage struct {
+	category model.ContextCategory
+	source   string
+	detail   string
+	role     model.Role
+	content  string
+	toolID   string
+	tokens   int
+}
+
+type toolMetadataOverridesProvider interface {
+	ToolMetadataOverrides() map[string]tool.ToolMetadata
+}
+
 // Collector 用于在单次 LLM 调用步骤内收集各阶段的上下文增量贡献并生成最终统计快照。
 type Collector struct {
-	mu            sync.Mutex
-	cfg           agent.ContextUsageConfig
-	callIndex     int
-	entries       []rawEntry
-	beforeSnap    *model.ContextWindowUsage
-	fingerprint   uint64
-	toolInjects   []trackedToolInjection
-	userSummaries []trackedUserSummary
-	finalized     bool
+	mu              sync.Mutex
+	cfg             agent.ContextUsageConfig
+	inv             *agent.Invocation
+	callIndex       int
+	entries         []rawEntry
+	dynamicToolMeta map[string]tool.ToolMetadata
+	beforeSnap      *model.ContextWindowUsage
+	fingerprint     uint64
+	actualModel     model.Model
+	toolInjects     []trackedToolInjection
+	userSummaries   []trackedUserSummary
+	nonSysTracked   []trackedNonSysMessage
+	finalized       bool
 }
 
 // Attach 创建新的 Collector 并以无锁原子指针挂载到 Invocation 上，仅在启用追踪时生效。
@@ -78,6 +96,7 @@ func Attach(inv *agent.Invocation, cfg agent.ContextUsageConfig, callIndex int) 
 	}
 	c := &Collector{
 		cfg:       cfg,
+		inv:       inv,
 		callIndex: callIndex,
 	}
 	inv.SetContextUsageCollector(c)
@@ -111,6 +130,16 @@ func (c *Collector) Config() agent.ContextUsageConfig {
 		return agent.ContextUsageConfig{}
 	}
 	return c.cfg
+}
+
+// SetActualModel 记录实际成功响应的候选模型（用于 failover 等包装模型在切换后纠正窗口上限与模型名）。
+func (c *Collector) SetActualModel(m model.Model) {
+	if c == nil || m == nil {
+		return
+	}
+	c.mu.Lock()
+	c.actualModel = m
+	c.mu.Unlock()
 }
 
 // Checkpoint 返回当前已记录的分段数量，配合 Restore 用于同步上下文压缩重建时回滚。
@@ -196,33 +225,47 @@ func (c *Collector) RecordToolResultInjection(
 	})
 }
 
-// RequestSnapshot 记录 BeforeModel 插件执行前的轻量请求状态，用于精确提取插件增量文本。
-type RequestSnapshot struct {
-	msgCount   int
-	sysIndex   int
-	sysContent string
+type msgSnapshot struct {
+	role    model.Role
+	content string
+	toolID  string
 }
 
-// SnapshotRequest 在插件 BeforeModel 回调执行前采集轻量请求快照（string 仅复制 16 字节头，无堆拷贝）。
+// RequestSnapshot 记录 BeforeModel 插件或回调执行前的轻量请求快照，用于精确计算增删改差量。
+type RequestSnapshot struct {
+	msgs      []msgSnapshot
+	toolNames map[string]struct{}
+}
+
+// SnapshotRequest 在插件或 BeforeModel 回调执行前采集轻量请求快照。
 func SnapshotRequest(req *model.Request) RequestSnapshot {
 	if req == nil {
 		return RequestSnapshot{}
 	}
 	snap := RequestSnapshot{
-		msgCount: len(req.Messages),
-		sysIndex: -1,
+		msgs: make([]msgSnapshot, len(req.Messages)),
 	}
 	for i := range req.Messages {
-		if req.Messages[i].Role == model.RoleSystem {
-			snap.sysIndex = i
-			snap.sysContent = req.Messages[i].Content
-			break
+		snap.msgs[i] = msgSnapshot{
+			role:    req.Messages[i].Role,
+			content: req.Messages[i].Content,
+			toolID:  req.Messages[i].ToolID,
+		}
+	}
+	if len(req.Tools) > 0 {
+		snap.toolNames = make(map[string]struct{}, len(req.Tools))
+		for name := range req.Tools {
+			snap.toolNames[name] = struct{}{}
 		}
 	}
 	return snap
 }
 
-// RecordPluginDelta 根据前后快照对比，将 BeforeModel 插件对请求消息的增量修改精确归因到对应分类。
+func msgMatchesSnapshot(m model.Message, s msgSnapshot) bool {
+	return m.Role == s.role && m.Content == s.content && m.ToolID == s.toolID
+}
+
+// RecordPluginDelta 根据前后快照对比，将 BeforeModel 插件或回调对消息与工具的修改精确归因到对应分类。
 func (c *Collector) RecordPluginDelta(
 	pluginName string,
 	category model.ContextCategory,
@@ -240,30 +283,152 @@ func (c *Collector) RecordPluginDelta(
 		source = "plugin_prompt"
 	}
 
-	// 场景 1：插件前置或追加了新的消息。
-	if len(req.Messages) > before.msgCount {
-		addedCount := len(req.Messages) - before.msgCount
-		// 大多数插件（如 GlobalInstruction）在原本无系统消息时会在首部插入一条 RoleSystem 消息。
-		if before.sysIndex < 0 && req.Messages[0].Role == model.RoleSystem {
-			c.RecordText(category, source, pluginName, req.Messages[0].Content)
-			return
+	// 1. 记录插件在 BeforeModel 中动态新增的工具来源（归为 SourcePlugin）。
+	if pluginName != "" && len(req.Tools) > 0 {
+		for name := range req.Tools {
+			if _, existed := before.toolNames[name]; !existed {
+				c.mu.Lock()
+				if c.dynamicToolMeta == nil {
+					c.dynamicToolMeta = make(map[string]tool.ToolMetadata)
+				}
+				if _, set := c.dynamicToolMeta[name]; !set {
+					c.dynamicToolMeta[name] = tool.ToolMetadata{
+						Source: tool.SourcePlugin,
+						Group:  pluginName,
+					}
+				}
+				c.mu.Unlock()
+			}
 		}
-		c.RecordMessages(category, source, pluginName, req.Messages[len(req.Messages)-addedCount:])
+	}
+
+	// 2. 通过公共前缀与公共后缀精确比对消息列表变化（支持前插、尾追加、中插、替换与删除）。
+	beforeMsgs := before.msgs
+	afterMsgs := req.Messages
+
+	prefix := 0
+	for prefix < len(beforeMsgs) && prefix < len(afterMsgs) && msgMatchesSnapshot(afterMsgs[prefix], beforeMsgs[prefix]) {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(beforeMsgs)-prefix && suffix < len(afterMsgs)-prefix &&
+		msgMatchesSnapshot(afterMsgs[len(afterMsgs)-1-suffix], beforeMsgs[len(beforeMsgs)-1-suffix]) {
+		suffix++
+	}
+
+	beforeMid := beforeMsgs[prefix : len(beforeMsgs)-suffix]
+	afterMid := afterMsgs[prefix : len(afterMsgs)-suffix]
+	if len(beforeMid) == 0 && len(afterMid) == 0 {
 		return
 	}
 
-	// 场景 2：插件修改了既有系统消息的内容。
-	if before.sysIndex >= 0 && before.sysIndex < len(req.Messages) &&
-		req.Messages[before.sysIndex].Role == model.RoleSystem {
-		after := req.Messages[before.sysIndex].Content
-		if after == before.sysContent {
-			return
+	// 场景 A：纯新增消息（前插、中插或追加，含已有 System 时再前插新 System 的场景）。
+	if len(beforeMid) == 0 {
+		for _, m := range afterMid {
+			if m.Role == model.RoleSystem {
+				c.RecordText(category, source, pluginName, m.Content)
+			} else {
+				msgCat := category
+				if pluginName == "" && source == "before_model_callback" {
+					msgCat = model.ContextCategoryConversation
+				}
+				c.RecordMessages(msgCat, source, pluginName, []model.Message{m})
+			}
 		}
-		added := extractInsertedText(before.sysContent, after)
-		if added != "" {
-			c.RecordText(category, source, pluginName, added)
+		return
+	}
+
+	// 场景 B：等长原地修改（如在既有 System 消息上追加、前置、中插或整段替换）。
+	if len(beforeMid) == len(afterMid) {
+		for i := range afterMid {
+			bm := beforeMid[i]
+			am := afterMid[i]
+			if msgMatchesSnapshot(am, bm) {
+				continue
+			}
+			if bm.role == model.RoleSystem && am.Role == model.RoleSystem {
+				if strings.Contains(am.Content, bm.content) {
+					// 纯增量（前插或尾追加）：精确提取新增片段。
+					if added := extractInsertedText(bm.content, am.Content); added != "" {
+						c.RecordText(category, source, pluginName, added)
+					}
+				} else {
+					// 替换或删改：清理已被覆盖的旧系统文本条目，并记录新文本。
+					c.pruneReplacedSystemEntries(req.Messages)
+					if added := extractInsertedText(bm.content, am.Content); added != "" {
+						c.RecordText(category, source, pluginName, added)
+					}
+				}
+				continue
+			}
+			// 非 System 消息被修改：若长度增长则记录新增文本，否则记录替换后的完整消息。
+			msgCat := category
+			if pluginName == "" && source == "before_model_callback" {
+				msgCat = model.ContextCategoryConversation
+			}
+			if bm.role == am.Role && strings.Contains(am.Content, bm.content) {
+				if added := extractInsertedText(bm.content, am.Content); added != "" {
+					c.RecordMessages(msgCat, source, pluginName, []model.Message{{
+						Role:    am.Role,
+						Content: added,
+						ToolID:  am.ToolID,
+					}})
+				}
+			} else {
+				c.RecordMessages(msgCat, source, pluginName, []model.Message{am})
+			}
+		}
+		return
+	}
+
+	// 场景 C：复杂增删改（同时发生删除与新增）：清理失效的系统文本条目并记录新增段。
+	c.pruneReplacedSystemEntries(req.Messages)
+	for _, m := range afterMid {
+		if m.Role == model.RoleSystem {
+			c.RecordText(category, source, pluginName, m.Content)
+		} else {
+			msgCat := category
+			if pluginName == "" && source == "before_model_callback" {
+				msgCat = model.ContextCategoryConversation
+			}
+			c.RecordMessages(msgCat, source, pluginName, []model.Message{m})
 		}
 	}
+}
+
+// pruneReplacedSystemEntries 移除已被回调替换或删除、不再出现在当前系统消息中的旧文本记录。
+func (c *Collector) pruneReplacedSystemEntries(messages []model.Message) {
+	var sysContents []string
+	for i := range messages {
+		if messages[i].Role == model.RoleSystem {
+			sysContents = append(sysContents, messages[i].Content)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.entries[:0]
+	for _, e := range c.entries {
+		if e.kind == entryKindText && !(e.category == model.ContextCategoryConversation && e.source == "session_summary" && e.detail == "user") {
+			if !textPresentInAny(e.text, sysContents) {
+				continue
+			}
+		}
+		kept = append(kept, e)
+	}
+	c.entries = kept
+}
+
+func textPresentInAny(text string, corpus []string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	for _, c := range corpus {
+		if strings.Contains(c, text) || strings.Contains(c, trimmed) {
+			return true
+		}
+	}
+	return false
 }
 
 // extractInsertedText 按 UTF-8 rune 边界精确提取 after 相对 before 新增的文本片段，
@@ -325,6 +490,10 @@ func (c *Collector) FinalizeBeforeModel(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if inv != nil {
+		c.inv = inv
+	}
+
 	counter := c.cfg.TokenCounter
 	if counter == nil {
 		counter = model.NewSimpleTokenCounter()
@@ -336,14 +505,28 @@ func (c *Collector) FinalizeBeforeModel(
 		modelName = callModel.Info().Name
 	}
 
+	// 收集当前最终请求中的全部系统文本，用于过滤已被覆盖/删除的过期系统文本记录。
+	var sysContents []string
+	for i := range req.Messages {
+		if req.Messages[i].Role == model.RoleSystem {
+			sysContents = append(sysContents, req.Messages[i].Content)
+		}
+	}
+
 	segments := make([]model.ContextSegment, 0, len(c.entries)+len(req.Tools))
 	c.toolInjects = c.toolInjects[:0]
 	c.userSummaries = c.userSummaries[:0]
+	c.nonSysTracked = c.nonSysTracked[:0]
 
 	for _, e := range c.entries {
 		var tokens int
 		switch e.kind {
 		case entryKindText:
+			isUserSummary := e.category == model.ContextCategoryConversation &&
+				e.source == "session_summary" && e.detail == "user"
+			if !isUserSummary && len(sysContents) > 0 && !textPresentInAny(e.text, sysContents) {
+				continue
+			}
 			t, err := counter.CountTokens(ctx, model.Message{
 				Role:    model.RoleSystem,
 				Content: e.text,
@@ -351,8 +534,7 @@ func (c *Collector) FinalizeBeforeModel(
 			if err == nil {
 				tokens = t
 			}
-			if tokens > 0 && e.category == model.ContextCategoryConversation &&
-				e.source == "session_summary" && e.detail == "user" {
+			if tokens > 0 && isUserSummary {
 				c.userSummaries = append(c.userSummaries, trackedUserSummary{
 					text:   e.text,
 					tokens: tokens,
@@ -363,6 +545,26 @@ func (c *Collector) FinalizeBeforeModel(
 				t, err := counter.CountTokensRange(ctx, e.messages, 0, len(e.messages))
 				if err == nil {
 					tokens = t
+				}
+				// 记录所有非 history 的非 system 消息分段，供裁剪重算时精确去重与淘汰。
+				if tokens > 0 && !(e.category == model.ContextCategoryConversation && e.source == "history") {
+					for _, m := range e.messages {
+						if m.Role == model.RoleSystem {
+							continue
+						}
+						mt, merr := counter.CountTokens(ctx, m)
+						if merr == nil && mt > 0 {
+							c.nonSysTracked = append(c.nonSysTracked, trackedNonSysMessage{
+								category: e.category,
+								source:   e.source,
+								detail:   e.detail,
+								role:     m.Role,
+								content:  m.Content,
+								toolID:   m.ToolID,
+								tokens:   mt,
+							})
+						}
+					}
 				}
 			}
 		case entryKindToolResultInjection:
@@ -400,9 +602,9 @@ func (c *Collector) FinalizeBeforeModel(
 		segments = appendFallbackMessageSegments(ctx, counter, req.Messages, segments)
 	}
 
-	// 按工具来源元数据统计 req.Tools 的 JSON Schema Token 占用。
+	// 按优先级解析工具来源元数据并统计 req.Tools 的 JSON Schema Token 占用。
 	if len(req.Tools) > 0 {
-		segments = appendToolSegments(ctx, counter, req.Tools, segments)
+		segments = c.appendToolSegments(ctx, inv, counter, req.Tools, segments)
 	}
 
 	// 合并 (Category, Source, Detail) 相同的分段，使输出结构更整洁。
@@ -424,8 +626,9 @@ func (c *Collector) FinalizeBeforeModel(
 }
 
 // FinalizeAfterModel 在收到模型响应后完成最终快照构建：
-// 1. 通过内容哈希指纹检测模型适配器内部是否触发了 EnableTokenTailoring 裁剪，并在必要时精确重算留存分段；
-// 2. 结合模型真实返回的 Usage.PromptTokens 执行对齐校准。
+// 1. 若 failover 等包装模型切换了候选模型，更新实际 ModelName 与 ContextWindow；
+// 2. 通过内容哈希指纹检测模型适配器内部是否触发了 EnableTokenTailoring 裁剪，并在必要时精确重算留存分段；
+// 3. 结合模型真实返回的 Usage.PromptTokens 执行对齐校准。
 func (c *Collector) FinalizeAfterModel(
 	ctx context.Context,
 	req *model.Request,
@@ -439,6 +642,17 @@ func (c *Collector) FinalizeAfterModel(
 
 	usage := c.beforeSnap.Clone()
 	usage.Phase = model.ContextUsagePhaseAfterModel
+
+	// 若 failover 切换到了备用模型，用实际成功响应的候选模型更新 ModelName 与 ContextWindow
+	// （依然保持 RunOptions.ModelContextWindow 的最高优先级）。
+	if c.actualModel != nil {
+		if info := c.actualModel.Info(); info.Name != "" {
+			usage.ModelName = info.Name
+		}
+		if w := resolveContextWindow(c.inv, c.actualModel); w > 0 {
+			usage.ContextWindow = w
+		}
+	}
 
 	// 通过全量消息内容 FNV-1a 哈希检测模型适配器是否在 GenerateContent 内部修改了 req.Messages。
 	if req != nil {
@@ -504,13 +718,13 @@ func (c *Collector) recomputeTailoredConversation(
 		}
 	}
 
-	// 计算哪些 tool-result 注入的 Skill 正文仍留在裁剪后的消息中，
-	// 仅保留仍存留的注入分段并从 tailoredTokens 中扣除对应 Token，避免重复统计或残留已被裁掉的 Skill。
 	type segKey struct {
 		cat    model.ContextCategory
 		source string
 		detail string
 	}
+
+	// 1. 核对 tool-result 注入的 Skill 正文留存情况。
 	injectedTotals := make(map[segKey]int, len(c.toolInjects))
 	survivingInjected := make(map[segKey]int, len(c.toolInjects))
 	survivingInjectTokens := 0
@@ -537,7 +751,31 @@ func (c *Collector) recomputeTailoredConversation(
 		}
 	}
 
-	// 计算用户模式注入的 session_summary 是否仍留存在裁剪后的用户消息中。
+	// 2. 核对所有非 history 的非 system 消息分段（如 plugin 追加的 User 消息、BeforeModel 注入消息等）
+	// 是否仍留存在裁剪后的 nonSys 中，避免既保留该分段又在 history 中重复计入。
+	nonSysTrackedTotals := make(map[segKey]int, len(c.nonSysTracked))
+	survivingNonSysTracked := make(map[segKey]int, len(c.nonSysTracked))
+	survivingNonSysTrackedTokens := 0
+	usedNonSysIdx := make([]bool, len(nonSys))
+	for _, tracked := range c.nonSysTracked {
+		k := segKey{cat: tracked.category, source: tracked.source, detail: tracked.detail}
+		nonSysTrackedTotals[k] += tracked.tokens
+
+		for idx, m := range nonSys {
+			if usedNonSysIdx[idx] {
+				continue
+			}
+			if m.Role == tracked.role && m.ToolID == tracked.toolID &&
+				(m.Content == tracked.content || (tracked.content != "" && strings.Contains(m.Content, tracked.content))) {
+				usedNonSysIdx[idx] = true
+				survivingNonSysTracked[k] += tracked.tokens
+				survivingNonSysTrackedTokens += tracked.tokens
+				break
+			}
+		}
+	}
+
+	// 3. 核对用户模式注入的 session_summary 是否仍留存在裁剪后的用户消息中。
 	survivingUserSummaryTokens := 0
 	for _, us := range c.userSummaries {
 		for _, uc := range survivingUserContents {
@@ -551,8 +789,8 @@ func (c *Collector) recomputeTailoredConversation(
 	kept := make([]model.ContextSegment, 0, len(usage.Segments))
 	for _, seg := range usage.Segments {
 		if seg.Category == model.ContextCategoryConversation {
-			// 仅保留位于系统消息中的记忆、召回及 system 模式摘要；
-			// user 模式摘要与历史轮次按裁剪后实际留存情况重新归因。
+			// 保留位于系统消息中的记忆、召回及 system 模式摘要；
+			// 非 system 对话类分段按裁剪后留存结果重新归因。
 			if seg.Source == "preload_memory" ||
 				seg.Source == "preload_session_recall" ||
 				(seg.Source == "session_summary" && seg.Detail != "user") {
@@ -560,18 +798,33 @@ func (c *Collector) recomputeTailoredConversation(
 			}
 			continue
 		}
-		// 若分段包含 tool-result 注入内容，将已被裁掉的注入量扣除。
 		k := segKey{cat: seg.Category, source: seg.Source, detail: seg.Detail}
 		if origInj, ok := injectedTotals[k]; ok {
-			dropped := origInj - survivingInjected[k]
-			if dropped > 0 {
+			if dropped := origInj - survivingInjected[k]; dropped > 0 {
 				seg.EstimatedTokens -= dropped
 			}
-			if seg.EstimatedTokens <= 0 {
-				continue
+		}
+		if origTracked, ok := nonSysTrackedTotals[k]; ok {
+			if dropped := origTracked - survivingNonSysTracked[k]; dropped > 0 {
+				seg.EstimatedTokens -= dropped
 			}
 		}
+		if seg.EstimatedTokens <= 0 {
+			continue
+		}
 		kept = append(kept, seg)
+	}
+
+	// 补回留存的 conversation 类非 history 分段（例如 surviving few_shot / injected_context / before_model_callback）。
+	for k, tokens := range survivingNonSysTracked {
+		if k.cat == model.ContextCategoryConversation && tokens > 0 {
+			kept = append(kept, model.ContextSegment{
+				Category:        k.cat,
+				Source:          k.source,
+				Detail:          k.detail,
+				EstimatedTokens: tokens,
+			})
+		}
 	}
 
 	if survivingUserSummaryTokens > 0 {
@@ -583,8 +836,8 @@ func (c *Collector) recomputeTailoredConversation(
 		})
 	}
 
-	// 从非 system 消息总 Token 中扣除已单独归因的留存 Skill 注入与留存 user 模式摘要，剩余部分归入 history。
-	historyTokens := tailoredTokens - survivingInjectTokens - survivingUserSummaryTokens
+	// 从非 system 消息总 Token 中扣除已单独归因的所有留存分段，剩余部分归入 history，确保零重复计数。
+	historyTokens := tailoredTokens - survivingInjectTokens - survivingNonSysTrackedTokens - survivingUserSummaryTokens
 	if historyTokens < 0 {
 		historyTokens = 0
 	}
@@ -635,12 +888,24 @@ func appendFallbackMessageSegments(
 	return segments
 }
 
-func appendToolSegments(
+func (c *Collector) appendToolSegments(
 	ctx context.Context,
+	inv *agent.Invocation,
 	counter model.TokenCounter,
 	tools map[string]tool.Tool,
 	segments []model.ContextSegment,
 ) []model.ContextSegment {
+	var agentOverrides map[string]tool.ToolMetadata
+	if inv != nil && inv.Agent != nil {
+		if provider, ok := inv.Agent.(toolMetadataOverridesProvider); ok {
+			agentOverrides = provider.ToolMetadataOverrides()
+		}
+	}
+	var externalNames map[string]bool
+	if inv != nil {
+		externalNames = inv.RunOptions.ExternalToolNames
+	}
+
 	names := make([]string, 0, len(tools))
 	for name := range tools {
 		names = append(names, name)
@@ -660,7 +925,17 @@ func appendToolSegments(
 		if err != nil || tokens <= 0 {
 			continue
 		}
+		// 来源解析优先级：显式工具元数据 > 插件动态添加 > 扩展注册元数据 > 外部工具 > 默认 function_tools。
 		meta := tool.MetadataOf(t)
+		if meta.Source == "" {
+			if dyn, ok := c.dynamicToolMeta[name]; ok {
+				meta = dyn
+			} else if ext, ok := agentOverrides[name]; ok {
+				meta = ext
+			} else if externalNames[name] {
+				meta = tool.ToolMetadata{Source: tool.SourceExternal}
+			}
+		}
 		cat, src := classifyTool(meta)
 		segments = append(segments, model.ContextSegment{
 			Category:        cat,

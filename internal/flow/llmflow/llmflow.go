@@ -1814,9 +1814,6 @@ func appendRunOptionTools(
 			continue
 		}
 		seen[name] = true
-		if meta := tool.MetadataOf(tl); meta.Source == "" {
-			tl = tool.WithMetadata(tl, tool.ToolMetadata{Source: tool.SourceExternal})
-		}
 		allTools = append(allTools, tl)
 		externalNames[name] = true
 		if hasUserToolTracking {
@@ -1961,6 +1958,7 @@ func (f *Flow) callLLM(
 				cfg.Callback(ctx, beforeUsage.Clone())
 			}
 		}
+		ctx = model.WithActualModelReporter(ctx, collector.SetActualModel)
 	}
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {
@@ -1992,9 +1990,27 @@ func (f *Flow) runBeforeModelCallbacks(
 		return withInvocationContextIfMissing(ctx, invocation), resp, nil
 	}
 	ctx = withInvocationContextIfMissing(ctx, invocation)
+	var (
+		collector *contextusage.Collector
+		beforeCB  contextusage.RequestSnapshot
+	)
+	if f.modelCallbacks != nil {
+		if c := contextusage.FromInvocation(invocation); c != nil {
+			collector = c
+			beforeCB = contextusage.SnapshotRequest(llmRequest)
+		}
+	}
 	newCtx, resp, err := runBeforeModelCallbacksWith(ctx, invocation, llmRequest, f.modelCallbacks)
 	if err != nil {
 		log.ErrorfContext(newCtx, "Before model callback failed for agent %s: %v", invocation.AgentName, err)
+	} else if collector != nil && resp == nil {
+		collector.RecordPluginDelta(
+			"",
+			model.ContextCategorySystemPrompt,
+			"before_model_callback",
+			beforeCB,
+			llmRequest,
+		)
 	}
 	return withInvocationContextIfMissing(newCtx, invocation), resp, err
 }

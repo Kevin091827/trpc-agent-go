@@ -43,6 +43,7 @@ type Registry struct {
 	modelCallbacks *model.Callbacks
 	toolCallbacks  *tool.Callbacks
 	tools          []tool.Tool
+	toolMetadata   map[string]tool.ToolMetadata
 }
 
 // newRegistry is the package-internal Registry constructor used by
@@ -91,14 +92,20 @@ func (r *Registry) Tools(tools ...tool.Tool) {
 		if t == nil {
 			continue
 		}
-		meta := tool.MetadataOf(t)
-		if meta.Source == "" {
-			meta.Source = tool.SourcePlugin
+		// 保持原始工具实例不包装，避免影响 StateDelta/InnerTextMode/指针过滤等既有行为；
+		// 将扩展来源元数据单独记录在 toolMetadata 映射表中供上下文统计查询。
+		if decl := t.Declaration(); decl != nil && decl.Name != "" {
+			if r.toolMetadata == nil {
+				r.toolMetadata = make(map[string]tool.ToolMetadata)
+			}
+			if _, exists := r.toolMetadata[decl.Name]; !exists {
+				r.toolMetadata[decl.Name] = tool.ToolMetadata{
+					Source: tool.SourcePlugin,
+					Group:  r.name,
+				}
+			}
 		}
-		if meta.Group == "" {
-			meta.Group = r.name
-		}
-		r.tools = append(r.tools, tool.WithMetadata(t, meta))
+		r.tools = append(r.tools, t)
 	}
 }
 

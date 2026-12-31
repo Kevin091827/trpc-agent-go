@@ -99,6 +99,7 @@ func (m *failoverModel) GenerateContentIter(
 type attempt struct {
 	index     int
 	candidate model.Model
+	request   *model.Request
 	seq       model.Seq[*model.Response]
 	failures  []failureRecord
 	cancel    context.CancelFunc
@@ -122,6 +123,7 @@ func (m *failoverModel) prepareAttempt(
 			return &attempt{
 				index:     i,
 				candidate: m.candidates[i],
+				request:   candidateRequest,
 				seq:       seq,
 				failures:  currentFailures,
 				cancel:    cancel,
@@ -158,6 +160,10 @@ func (m *failoverModel) runAttempts(
 			}
 			if !hasFailoverResponseError(cloned) {
 				seenFirstNonErrorChunk = true
+				if currentAttempt.request != nil {
+					request.Messages = currentAttempt.request.Messages
+				}
+				model.ReportActualModel(ctx, currentAttempt.candidate)
 				return yield(cloned)
 			}
 			failures := appendFailure(

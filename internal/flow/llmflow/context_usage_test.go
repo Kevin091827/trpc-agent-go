@@ -11,13 +11,17 @@ package llmflow_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/agent/extension"
 	"trpc.group/trpc-go/trpc-agent-go/agent/llmagent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/model"
+	"trpc.group/trpc-go/trpc-agent-go/model/failover"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/runner"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
@@ -763,4 +767,284 @@ func TestContextUsageTracking_PartialOnlyStreamEmitsDiagnosticExtension(t *testi
 	require.Equal(t, 123, callbackUsages[0].PromptTokens)
 	require.Len(t, extUsages, 1)
 	require.Equal(t, 123, extUsages[0].PromptTokens)
+}
+
+// 1 rune = 1 token 的精确计数器，用于验证分项估算与最终请求严格对齐。
+type runeTokenCounter struct{}
+
+func (runeTokenCounter) CountTokens(_ context.Context, msg model.Message) (int, error) {
+	return len([]rune(msg.Content)), nil
+}
+
+func (c runeTokenCounter) CountTokensRange(ctx context.Context, msgs []model.Message, start, end int) (int, error) {
+	total := 0
+	for i := start; i < end; i++ {
+		t, _ := c.CountTokens(ctx, msgs[i])
+		total += t
+	}
+	return total, nil
+}
+
+type exactEchoPromptTokensModel struct {
+	name          string
+	contextWindow int
+	fail          bool
+	headOutMax    int
+}
+
+func (m *exactEchoPromptTokensModel) GenerateContent(ctx context.Context, req *model.Request) (<-chan *model.Response, error) {
+	if m.fail {
+		return nil, errors.New("primary failed")
+	}
+	if m.headOutMax > 0 {
+		tailored, err := model.NewHeadOutStrategy(runeTokenCounter{}).TailorMessages(ctx, req.Messages, m.headOutMax)
+		if err == nil {
+			req.Messages = tailored
+		}
+	}
+	pt, _ := (runeTokenCounter{}).CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{
+		ID:     "exact-1",
+		Object: model.ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []model.Choice{{
+			Index:   0,
+			Message: model.NewAssistantMessage("ok"),
+		}},
+		Usage: &model.Usage{PromptTokens: pt, CompletionTokens: 2, TotalTokens: pt + 2},
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *exactEchoPromptTokensModel) Info() model.Info {
+	return model.Info{Name: m.name, ContextWindow: m.contextWindow}
+}
+
+type funcBeforeModelPlugin struct {
+	name string
+	fn   func(req *model.Request)
+}
+
+func (p *funcBeforeModelPlugin) Name() string { return p.name }
+func (p *funcBeforeModelPlugin) Register(r *plugin.Registry) {
+	r.BeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+		if args != nil && args.Request != nil {
+			p.fn(args.Request)
+		}
+		return nil, nil
+	})
+}
+
+type demoExtension struct {
+	name  string
+	tools []tool.Tool
+}
+
+func (e *demoExtension) Name() string               { return e.name }
+func (e *demoExtension) Register(r *extension.Registry) { r.Tools(e.tools...) }
+
+// P1-2 & P1-3 回归测试：覆盖 BeforeModel 追加、插件前插 System、插件替换 System、插件追加 User 后裁剪（无重复计数）。
+func TestContextUsageTracking_CallbackPluginMutationsAndTailoring(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(
+		t *testing.T,
+		m model.Model,
+		mc *model.Callbacks,
+		plugins ...plugin.Plugin,
+	) *model.ContextWindowUsage {
+		t.Helper()
+		var got *model.ContextWindowUsage
+		a := llmagent.New(
+			"a",
+			llmagent.WithInstruction("X"), // 1 rune
+			llmagent.WithModel(m),
+			llmagent.WithModelCallbacks(mc),
+		)
+		rOpts := []runner.Option{runner.WithSessionService(inmemory.NewSessionService())}
+		if len(plugins) > 0 {
+			rOpts = append(rOpts, runner.WithPlugins(plugins...))
+		}
+		r := runner.NewRunner("app", a, rOpts...)
+		evCh, err := r.Run(
+			ctx, "u1", "s1",
+			model.NewUserMessage(strings.Repeat("u", 400)),
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(runeTokenCounter{}),
+				agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+					got = u
+				}),
+			),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.NotNil(t, got)
+		return got
+	}
+
+	// 1. 普通 BeforeModel 在原指令后追加 500 字 -> EstimatedTotal 准确包含 500 字。
+	cbAppend := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+		args.Request.Messages[0].Content += "\n\n" + strings.Repeat("b", 500)
+		return nil, nil
+	})
+	u1 := runCase(t, &exactEchoPromptTokensModel{name: "m", contextWindow: 8192}, cbAppend)
+	require.Equal(t, 901, u1.EstimatedTotal)
+	require.Equal(t, 500+1, u1.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+
+	// 2. 已有 System 时插件前插 1000 字 System -> 准确归给 plugin（不再误归尾消息）。
+	pPrependSys := &funcBeforeModelPlugin{
+		name: "p_prepend_sys",
+		fn: func(req *model.Request) {
+			req.Messages = append([]model.Message{model.NewSystemMessage(strings.Repeat("p", 1000))}, req.Messages...)
+		},
+	}
+	u2 := runCase(t, &exactEchoPromptTokensModel{name: "m", contextWindow: 8192}, nil, pPrependSys)
+	require.Equal(t, 1000, u2.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	require.Equal(t, 1401, u2.EstimatedTotal)
+
+	// 3. 插件替换原 System -> 被替换的旧内容移除，仅计新内容。
+	pReplaceSys := &funcBeforeModelPlugin{
+		name: "p_replace_sys",
+		fn: func(req *model.Request) {
+			req.Messages[0].Content = strings.Repeat("r", 1000)
+		},
+	}
+	u3 := runCase(t, &exactEchoPromptTokensModel{name: "m", contextWindow: 8192}, nil, pReplaceSys)
+	require.Equal(t, 0, u3.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+	require.Equal(t, 1000, u3.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	require.Equal(t, 1400, u3.EstimatedTotal)
+
+	// 4. 插件追加 80 字 User 后经 HeadOut 裁剪（预算 100 -> 仅保留 System(1) + Plugin User(80)）-> 合计 81，ProtocolOverhead=0。
+	pAppendUser := &funcBeforeModelPlugin{
+		name: "p_append_user",
+		fn: func(req *model.Request) {
+			req.Messages = append(req.Messages, model.NewUserMessage(strings.Repeat("z", 80)))
+		},
+	}
+	u4 := runCase(t, &exactEchoPromptTokensModel{name: "m", contextWindow: 8192, headOutMax: 100}, nil, pAppendUser)
+	require.True(t, u4.Tailored)
+	require.Equal(t, 81, u4.PromptTokens)
+	require.Equal(t, 81, u4.EstimatedTotal)
+	require.Equal(t, 0, u4.ProtocolOverheadTokens)
+	require.Equal(t, 80, u4.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	require.Equal(t, 0, u4.Categories[model.ContextCategoryConversation].EstimatedTokens)
+}
+
+// P1 (Failover) 回归测试：首选模型失败切换到备用模型并裁剪时，窗口分母取备用模型 4096 且 Tailored=true。
+func TestContextUsageTracking_FailoverUsesBackupWindowAndTailoring(t *testing.T) {
+	ctx := context.Background()
+	primary := &exactEchoPromptTokensModel{name: "primary", contextWindow: 16384, fail: true}
+	backup := &exactEchoPromptTokensModel{name: "backup", contextWindow: 4096, headOutMax: 50}
+	fo, err := failover.New(failover.WithCandidates(primary, backup))
+	require.NoError(t, err)
+
+	var got *model.ContextWindowUsage
+	a := llmagent.New(
+		"a",
+		llmagent.WithInstruction("S"),
+		llmagent.WithModel(fo),
+	)
+	r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+	evCh, err := r.Run(
+		ctx, "u1", "s-fo",
+		model.NewUserMessage("latest short question"),
+		agent.WithMessages([]model.Message{
+			model.NewUserMessage(strings.Repeat("u", 200)),
+			model.NewAssistantMessage(strings.Repeat("a", 200)),
+			model.NewUserMessage("latest short question"),
+		}),
+		agent.WithContextUsageTracking(
+			agent.WithContextUsageTokenCounter(runeTokenCounter{}),
+			agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+				got = u
+			}),
+		),
+	)
+	require.NoError(t, err)
+	for range evCh {
+	}
+	require.NotNil(t, got)
+	require.Equal(t, "backup", got.ModelName)
+	require.Equal(t, 4096, got.ContextWindow)
+	require.True(t, got.Tailored)
+	require.Equal(t, got.PromptTokens, got.EstimatedTotal)
+}
+
+// P1-1 & P2 回归测试：
+// 1. 扩展工具不包装（保持原始指针）且归类为 skills_mcp_plugin/plugin_tools；
+// 2. 外部工具不包装（按指针过滤有效）；
+// 3. Agent 设 proportional + EmitEvent(true) + BeforeModel(true)，Run 显式传 false + Callback 时正确合并。
+func TestContextUsageTracking_NoToolWrappingAndConfigMerge(t *testing.T) {
+	ctx := context.Background()
+
+	extTool := function.NewFunctionTool(
+		func(_ context.Context, _ struct{}) (string, error) { return "ok", nil },
+		function.WithName("ext_fn"),
+		function.WithDescription("extension function tool"),
+	)
+	externalTool := function.NewFunctionTool(
+		func(_ context.Context, _ struct{}) (string, error) { return "ok", nil },
+		function.WithName("external_fn"),
+		function.WithDescription("external function tool"),
+	)
+
+	var filterSawOriginalPointer bool
+	var callbackUsages []*model.ContextWindowUsage
+
+	a := llmagent.New(
+		"a",
+		llmagent.WithInstruction("Hi"),
+		llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}),
+		llmagent.WithExtensions(&demoExtension{name: "my-ext", tools: []tool.Tool{extTool}}),
+		llmagent.WithContextUsageTracking(
+			agent.WithContextUsageCalibrationMode(model.CalibrationModeProportional),
+			agent.WithContextUsageEmitEvent(true),
+			agent.WithContextUsageBeforeModelCallback(true),
+		),
+	)
+	// 验证扩展工具保持原始实例引用（未被包装）。
+	foundOrigExt := false
+	for _, tl := range a.Tools() {
+		if tl == extTool {
+			foundOrigExt = true
+		}
+	}
+	require.True(t, foundOrigExt, "extension tool instance must not be wrapped")
+
+	r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+	evCh, err := r.Run(
+		ctx, "u1", "s-merge",
+		model.NewUserMessage("hello"),
+		agent.WithExternalTools([]tool.Tool{externalTool}),
+		agent.WithToolFilter(func(_ context.Context, tl tool.Tool) bool {
+			if tl == externalTool {
+				filterSawOriginalPointer = true
+			}
+			return true
+		}),
+		agent.WithContextUsageTracking(
+			agent.WithContextUsageEmitEvent(false),
+			agent.WithContextUsageBeforeModelCallback(false),
+			agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+				callbackUsages = append(callbackUsages, u)
+			}),
+		),
+	)
+	require.NoError(t, err)
+
+	var sawEventExt bool
+	for ev := range evCh {
+		if _, ok, _ := event.GetExtension[model.ContextWindowUsage](ev, event.ContextUsageExtensionKey); ok {
+			sawEventExt = true
+		}
+	}
+
+	require.True(t, filterSawOriginalPointer, "WithToolFilter must receive original external tool pointer")
+	require.False(t, sawEventExt, "Run-level EmitEvent(false) must override Agent-level EmitEvent(true)")
+	require.Len(t, callbackUsages, 1, "Run-level BeforeModelCallback(false) must override Agent-level true")
+	require.Equal(t, model.CalibrationModeProportional, callbackUsages[0].CalibrationMode, "Run-level tracking must preserve Agent-level CalibrationModeProportional")
+	require.Greater(t, callbackUsages[0].Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens, 0, "untagged extension FunctionTool must classify under skills_mcp_plugin")
 }

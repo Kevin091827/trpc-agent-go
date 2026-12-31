@@ -79,7 +79,8 @@ func TestFunctionToolMetadata(t *testing.T) {
 		function.WithName("search"),
 		function.WithDescription("search something"),
 	)
-	require.Equal(t, tool.ToolMetadata{Source: tool.SourceFunction}, tool.MetadataOf(fnTool))
+	// 未显式打标的 FunctionTool 返回零值，便于扩展/插件/外部来源优先归类，最终默认回退为 function_tools。
+	require.Equal(t, tool.ToolMetadata{}, tool.MetadataOf(fnTool))
 
 	customTool := function.NewFunctionTool(
 		func(_ context.Context, in struct{ Q string }) (string, error) { return in.Q, nil },

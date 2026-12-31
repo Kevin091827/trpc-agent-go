@@ -361,35 +361,33 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 			)
 			continue
 		}
-		var sb strings.Builder
+		startLen := lb.Len()
 		if sk.Body != "" {
-			sb.WriteString("\n[Loaded] ")
-			sb.WriteString(name)
-			sb.WriteString("\n")
-			p.appendSkillPathHints(&sb, ctx, repo, name)
-			sb.WriteString("\n")
-			sb.WriteString(sk.Body)
-			sb.WriteString("\n")
+			lb.WriteString("\n[Loaded] ")
+			lb.WriteString(name)
+			lb.WriteString("\n")
+			p.appendSkillPathHints(&lb, ctx, repo, name)
+			lb.WriteString("\n")
+			lb.WriteString(sk.Body)
+			lb.WriteString("\n")
 		}
 		// Docs
 		sel := p.getDocsSelection(ctx, inv, name)
 		// Summary line to make selected docs explicit.
-		sb.WriteString("Docs loaded: ")
+		lb.WriteString("Docs loaded: ")
 		if len(sel) == 0 {
-			sb.WriteString("none\n")
+			lb.WriteString("none\n")
 		} else {
-			sb.WriteString(strings.Join(sel, ", "))
-			sb.WriteString("\n")
+			lb.WriteString(strings.Join(sel, ", "))
+			lb.WriteString("\n")
 		}
 		if len(sel) > 0 {
 			if docText := p.buildDocsText(sk, sel); docText != "" {
-				sb.WriteString(docText)
+				lb.WriteString(docText)
 			}
 		}
-		skillBlock := sb.String()
-		lb.WriteString(skillBlock)
-		if collector != nil && skillBlock != "" {
-			collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_loaded", name, skillBlock)
+		if collector != nil && lb.Len() > startLen {
+			collector.RecordText(model.ContextCategorySkillsMCPPlugin, "skills_loaded", name, lb.String()[startLen:])
 		}
 	}
 	if s := lb.String(); s != "" {

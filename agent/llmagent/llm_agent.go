@@ -260,6 +260,14 @@ func New(name string, opts ...Option) *LLMAgent {
 	return a
 }
 
+// ToolMetadataOverrides 返回 Agent 扩展注册工具的来源元数据映射（不修改原始工具对象）。
+func (a *LLMAgent) ToolMetadataOverrides() map[string]tool.ToolMetadata {
+	if a == nil {
+		return nil
+	}
+	return a.option.extensionToolMetadata
+}
+
 // buildRequestProcessors constructs the request processors in the required order.
 func buildRequestProcessorsWithAgent(a *LLMAgent, options *Options) []flow.RequestProcessor {
 	var requestProcessors []flow.RequestProcessor

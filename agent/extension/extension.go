@@ -45,6 +45,7 @@ type Contributions struct {
 	modelCallbacks *model.Callbacks
 	toolCallbacks  *tool.Callbacks
 	tools          []tool.Tool
+	toolMetadata   map[string]tool.ToolMetadata
 }
 
 // Collect runs Register on every extension in install order and
@@ -95,6 +96,16 @@ func Collect(extensions []Extension) (*Contributions, error) {
 			return nil, err
 		}
 		contrib.tools = append(contrib.tools, r.tools...)
+		if len(r.toolMetadata) > 0 {
+			if contrib.toolMetadata == nil {
+				contrib.toolMetadata = make(map[string]tool.ToolMetadata, len(r.toolMetadata))
+			}
+			for name, meta := range r.toolMetadata {
+				if _, exists := contrib.toolMetadata[name]; !exists {
+					contrib.toolMetadata[name] = meta
+				}
+			}
+		}
 	}
 	return contrib, nil
 }
@@ -159,6 +170,18 @@ func (c *Contributions) Tools() []tool.Tool {
 		return nil
 	}
 	return append([]tool.Tool(nil), c.tools...)
+}
+
+// ToolMetadata 返回扩展注册工具的名称到来源元数据映射拷贝（不修改原始工具实例）。
+func (c *Contributions) ToolMetadata() map[string]tool.ToolMetadata {
+	if c == nil || len(c.toolMetadata) == 0 {
+		return nil
+	}
+	out := make(map[string]tool.ToolMetadata, len(c.toolMetadata))
+	for k, v := range c.toolMetadata {
+		out[k] = v
+	}
+	return out
 }
 
 // IsEmpty reports whether c carries no contributions. Convenience

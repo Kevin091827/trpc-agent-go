@@ -32,6 +32,11 @@ type ContextUsageConfig struct {
 	Callback model.ContextUsageCallback
 	// IncludeBeforeModel 是否同时在调用模型前（before_model 阶段）触发 Callback。
 	IncludeBeforeModel bool
+
+	// 记录哪些选项被调用方显式设置，确保 Run 级覆盖不会误重置 Agent 级配置，且显式 false 能关闭对应开关。
+	calibrationModeSet    bool
+	emitEventSet          bool
+	includeBeforeModelSet bool
 }
 
 // ContextUsageOption 用于配置 ContextUsageConfig 的函数式选项。
@@ -40,16 +45,12 @@ type ContextUsageOption func(*ContextUsageConfig)
 // NewContextUsageConfig 构造一个默认开启的 ContextUsageConfig。
 func NewContextUsageConfig(opts ...ContextUsageOption) ContextUsageConfig {
 	cfg := ContextUsageConfig{
-		Enabled:         true,
-		CalibrationMode: model.CalibrationModeOverhead,
+		Enabled: true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
-	}
-	if cfg.CalibrationMode == "" {
-		cfg.CalibrationMode = model.CalibrationModeOverhead
 	}
 	return cfg
 }
@@ -66,6 +67,7 @@ func WithContextUsageCalibrationMode(mode model.CalibrationMode) ContextUsageOpt
 	return func(cfg *ContextUsageConfig) {
 		if mode != "" {
 			cfg.CalibrationMode = mode
+			cfg.calibrationModeSet = true
 		}
 	}
 }
@@ -81,6 +83,7 @@ func WithContextUsageCallback(cb model.ContextUsageCallback) ContextUsageOption 
 func WithContextUsageEmitEvent(enable bool) ContextUsageOption {
 	return func(cfg *ContextUsageConfig) {
 		cfg.EmitEvent = enable
+		cfg.emitEventSet = true
 	}
 }
 
@@ -88,6 +91,7 @@ func WithContextUsageEmitEvent(enable bool) ContextUsageOption {
 func WithContextUsageBeforeModelCallback(enable bool) ContextUsageOption {
 	return func(cfg *ContextUsageConfig) {
 		cfg.IncludeBeforeModel = enable
+		cfg.includeBeforeModelSet = true
 	}
 }
 
@@ -99,8 +103,12 @@ func WithContextUsageTracking(opts ...ContextUsageOption) RunOption {
 }
 
 // MergeContextUsageConfig 合并 Agent 级默认配置与单次 Run 级覆盖配置。
+// 仅覆盖 Run 级显式设置的字段（支持用显式 false 关闭 Agent 级开启的开关），合并完成后再填充默认值。
 func MergeContextUsageConfig(base, override ContextUsageConfig) ContextUsageConfig {
 	if !override.Enabled {
+		if base.Enabled && base.CalibrationMode == "" {
+			base.CalibrationMode = model.CalibrationModeOverhead
+		}
 		return base
 	}
 	merged := base
@@ -108,17 +116,20 @@ func MergeContextUsageConfig(base, override ContextUsageConfig) ContextUsageConf
 	if override.TokenCounter != nil {
 		merged.TokenCounter = override.TokenCounter
 	}
-	if override.CalibrationMode != "" {
+	if override.calibrationModeSet || (override.CalibrationMode != "" && !base.calibrationModeSet && base.CalibrationMode == "") {
 		merged.CalibrationMode = override.CalibrationMode
+		merged.calibrationModeSet = true
 	}
-	if override.EmitEvent {
-		merged.EmitEvent = true
+	if override.emitEventSet || (!base.emitEventSet && override.EmitEvent) {
+		merged.EmitEvent = override.EmitEvent
+		merged.emitEventSet = true
 	}
 	if override.Callback != nil {
 		merged.Callback = override.Callback
 	}
-	if override.IncludeBeforeModel {
-		merged.IncludeBeforeModel = true
+	if override.includeBeforeModelSet || (!base.includeBeforeModelSet && override.IncludeBeforeModel) {
+		merged.IncludeBeforeModel = override.IncludeBeforeModel
+		merged.includeBeforeModelSet = true
 	}
 	if merged.CalibrationMode == "" {
 		merged.CalibrationMode = model.CalibrationModeOverhead
