@@ -226,3 +226,120 @@ func BenchmarkContextUsage_Disabled(b *testing.B) {
 		}
 	}
 }
+
+type twoStepToolModel struct {
+	step int
+}
+
+func (m *twoStepToolModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	m.step++
+	ch := make(chan *model.Response, 1)
+	if m.step == 1 {
+		// 模拟 OpenAI 工具调用场景：IsPartial=false, Done=false, 且无 Usage（覆盖 R4）。
+		ch <- &model.Response{
+			ID:     "resp-tool-call",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   false,
+			Choices: []model.Choice{{
+				Index: 0,
+				Message: model.Message{
+					Role: model.RoleAssistant,
+					ToolCalls: []model.ToolCall{{
+						ID:   "tc-1",
+						Type: "function",
+						Function: model.FunctionDefinitionParam{
+							Name:      "wrapped_echo",
+							Arguments: []byte(`{"text":"ping"}`),
+						},
+					}},
+				},
+			}},
+		}
+	} else {
+		ch <- &model.Response{
+			ID:     "resp-final",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Choices: []model.Choice{{
+				Index:   0,
+				Message: model.NewAssistantMessage("done: pong"),
+			}},
+			Usage: &model.Usage{PromptTokens: 300, CompletionTokens: 10, TotalTokens: 310},
+		}
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *twoStepToolModel) Info() model.Info {
+	return model.Info{Name: "two-step-model", ContextWindow: 16384}
+}
+
+// R1 + R4 联合回归测试：
+// 1. 经过 tool.WithMetadata 包装的普通同步函数工具可正常执行（不会误走流式路径失败）；
+// 2. 第一轮工具调用响应为 IsPartial=false, Done=false, Usage=nil 时，仍正常触发最终快照回调与事件扩展；
+// 3. 两轮调用共触发恰好 2 次回调和 2 个事件扩展。
+func TestContextUsageTracking_WrappedToolExecutionAndToolCallWithoutUsage(t *testing.T) {
+	ctx := context.Background()
+
+	rawTool := function.NewFunctionTool(
+		func(_ context.Context, in struct {
+			Text string `json:"text"`
+		}) (string, error) {
+			return "echo:" + in.Text, nil
+		},
+		function.WithName("wrapped_echo"),
+		function.WithDescription("Echo input text"),
+	)
+	wrappedTool := tool.WithMetadata(rawTool, tool.ToolMetadata{
+		Source: tool.SourcePlugin,
+		Group:  "my-ext",
+	})
+
+	var usages []*model.ContextWindowUsage
+	a := llmagent.New(
+		"assistant",
+		llmagent.WithInstruction("Use tools when needed."),
+		llmagent.WithModel(&twoStepToolModel{}),
+		llmagent.WithTools([]tool.Tool{wrappedTool}),
+	)
+	r := runner.NewRunner("test-app", a, runner.WithSessionService(inmemory.NewSessionService()))
+
+	evCh, err := r.Run(
+		ctx,
+		"user-1",
+		"sess-r1-r4",
+		model.NewUserMessage("please call echo"),
+		agent.WithContextUsageTracking(
+			agent.WithContextUsageEmitEvent(true),
+			agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+				usages = append(usages, u)
+			}),
+		),
+	)
+	require.NoError(t, err)
+
+	var extUsages []model.ContextWindowUsage
+	var sawToolResult bool
+	for ev := range evCh {
+		if ev.Response != nil && ev.Response.Error != nil {
+			t.Fatalf("unexpected error event: %v", ev.Response.Error.Message)
+		}
+		if ev.Response != nil && ev.Response.IsToolResultResponse() {
+			sawToolResult = true
+		}
+		if u, ok, extErr := event.GetExtension[model.ContextWindowUsage](ev, event.ContextUsageExtensionKey); extErr == nil && ok {
+			extUsages = append(extUsages, u)
+		}
+	}
+
+	require.True(t, sawToolResult, "wrapped callable tool should execute successfully")
+	require.Len(t, usages, 2, "both tool-call without usage and final answer must emit exactly one snapshot each")
+	require.Len(t, extUsages, 2, "both model response events must carry context usage extension")
+	require.Equal(t, 1, usages[0].LLMCallIndex)
+	require.Equal(t, 0, usages[0].PromptTokens)
+	require.Greater(t, usages[0].UsedTokens, 0)
+	require.Equal(t, 2, usages[1].LLMCallIndex)
+	require.Equal(t, 300, usages[1].PromptTokens)
+	require.Equal(t, 300, usages[1].UsedTokens)
+}

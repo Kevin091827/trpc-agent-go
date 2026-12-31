@@ -182,3 +182,28 @@ func ContextUsageHistory(inv *Invocation) []*model.ContextWindowUsage {
 	}
 	return out
 }
+
+// SetContextUsageCollector 以无锁原子方式设置当前 Invocation 活跃的上下文用量收集器（传 nil 表示清理）。
+func (inv *Invocation) SetContextUsageCollector(c any) {
+	if inv == nil {
+		return
+	}
+	if c == nil {
+		inv.contextUsageCollector.Store(nil)
+		return
+	}
+	v := c
+	inv.contextUsageCollector.Store(&v)
+}
+
+// ContextUsageCollector 无锁读取当前 Invocation 活跃的上下文用量收集器；未开启时直接返回 nil。
+func (inv *Invocation) ContextUsageCollector() any {
+	if inv == nil {
+		return nil
+	}
+	p := inv.contextUsageCollector.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}

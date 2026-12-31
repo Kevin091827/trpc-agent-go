@@ -64,11 +64,12 @@ func TestCollector_CheckpointRestoreAndToolClassification(t *testing.T) {
 		model.NewUserMessage("Latest question?"),
 	})
 
-	// Record tool-result skill injection; should credit skills_mcp_plugin and deduct from history.
+	// Record tool-result skill injection; should credit skills_mcp_plugin without double-deducting history.
 	collector.RecordToolResultInjection(
 		model.ContextCategorySkillsMCPPlugin,
 		"skills_loaded",
 		"pdf-reader",
+		"call-1",
 		"Full SKILL.md body content for pdf-reader.",
 	)
 
@@ -134,4 +135,193 @@ func TestCollector_CheckpointRestoreAndToolClassification(t *testing.T) {
 		sum += seg.CalibratedTokens
 	}
 	require.Equal(t, 500, sum)
+}
+
+type recordingTokenCounter struct {
+	recorded []string
+}
+
+func (r *recordingTokenCounter) CountTokens(_ context.Context, msg model.Message) (int, error) {
+	if msg.Content != "" {
+		r.recorded = append(r.recorded, msg.Content)
+	}
+	return len([]rune(msg.Content)), nil
+}
+
+func (r *recordingTokenCounter) CountTokensRange(ctx context.Context, msgs []model.Message, start, end int) (int, error) {
+	total := 0
+	for i := start; i < end; i++ {
+		t, err := r.CountTokens(ctx, msgs[i])
+		if err != nil {
+			return 0, err
+		}
+		total += t
+	}
+	return total, nil
+}
+
+// R2 回归测试：插件在系统提示词末尾追加、头部前置、中间插入（含中英文混合）均能精确提取新增片段。
+func TestCollector_RecordPluginDelta_ExactAppendPrependMiddleUTF8(t *testing.T) {
+	ctx := context.Background()
+	counter := &recordingTokenCounter{}
+	inv := agent.NewInvocation(
+		agent.WithInvocationRunOptions(agent.NewRunOptions(
+			agent.WithContextUsageTracking(
+				agent.WithContextUsageTokenCounter(counter),
+			),
+		)),
+	)
+	collector := contextusage.Attach(inv, inv.RunOptions.ContextUsage, 1)
+	defer contextusage.Detach(inv)
+
+	req := &model.Request{
+		Messages: []model.Message{model.NewSystemMessage("original prompt")},
+	}
+
+	// 1. 末尾追加英文
+	snap := contextusage.SnapshotRequest(req)
+	req.Messages[0].Content += "\n\nXYZ"
+	collector.RecordPluginDelta("p_append_en", model.ContextCategorySkillsMCPPlugin, "plugin_prompt", snap, req)
+
+	// 2. 末尾追加中文（多字节 UTF-8）
+	snap = contextusage.SnapshotRequest(req)
+	req.Messages[0].Content += "\n\n中文安全规则"
+	collector.RecordPluginDelta("p_append_zh", model.ContextCategoryRules, "plugin_prompt", snap, req)
+
+	// 3. 头部前置
+	snap = contextusage.SnapshotRequest(req)
+	req.Messages[0].Content = "HEAD_RULE\n\n" + req.Messages[0].Content
+	collector.RecordPluginDelta("p_prepend", model.ContextCategoryRules, "plugin_prompt", snap, req)
+
+	// 4. 中间插入
+	snap = contextusage.SnapshotRequest(req)
+	req.Messages[0].Content = strings.Replace(req.Messages[0].Content, "original prompt", "original 中间插入 prompt", 1)
+	collector.RecordPluginDelta("p_middle", model.ContextCategorySkillsMCPPlugin, "plugin_prompt", snap, req)
+
+	usage := collector.FinalizeBeforeModel(ctx, inv, &fakeModel{name: "m", contextWindow: 8192}, req)
+	require.NotNil(t, usage)
+	require.Equal(t, []string{"XYZ", "中文安全规则", "HEAD_RULE", "中间插入"}, counter.recorded)
+}
+
+// R3 回归测试：未裁剪路径下，Skill 正文注入工具结果后不再对初始历史重复扣减。
+func TestCollector_SkillToolResultInjection_NoDoubleDeduction(t *testing.T) {
+	ctx := context.Background()
+	counter := &recordingTokenCounter{} // 1 rune = 1 token，便于精确断言
+	inv := agent.NewInvocation(
+		agent.WithInvocationRunOptions(agent.NewRunOptions(
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter)),
+		)),
+	)
+	collector := contextusage.Attach(inv, inv.RunOptions.ContextUsage, 1)
+	defer contextusage.Detach(inv)
+
+	// 模拟 ContentRequestProcessor 记录未包含 Skill 正文的 200-rune 历史消息。
+	collector.RecordMessages(model.ContextCategoryConversation, "history", "", []model.Message{
+		model.NewUserMessage(strings.Repeat("a", 200)),
+	})
+	// 模拟 SkillsToolResultRequestProcessor 追加 12-rune Skill 正文。
+	collector.RecordToolResultInjection(
+		model.ContextCategorySkillsMCPPlugin,
+		"skills_loaded",
+		"demo-skill",
+		"call-1",
+		strings.Repeat("s", 12),
+	)
+
+	req := &model.Request{
+		Messages: []model.Message{
+			model.NewUserMessage(strings.Repeat("a", 200)),
+			model.NewToolMessage("call-1", "skill_load", strings.Repeat("s", 12)),
+		},
+	}
+	usage := collector.FinalizeBeforeModel(ctx, inv, &fakeModel{name: "m", contextWindow: 8192}, req)
+	require.NotNil(t, usage)
+	require.Equal(t, 200, usage.Categories[model.ContextCategoryConversation].EstimatedTokens)
+	require.Equal(t, 12, usage.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	require.Equal(t, 212, usage.EstimatedTotal)
+}
+
+// R6 回归测试：
+// 1. 等长内容替换能被 FNV-1a 指纹检测到（Tailored == true）；
+// 2. 裁剪后用户模式摘要保留时只算一次（不与 history 重复），被裁掉时同步移除；
+// 3. 裁剪后被裁掉的 Skill tool result 分段同步移除，留存的 Skill 保留且不重复计入 history。
+func TestCollector_TailoringRecompute_EqualLengthAndDroppedSources(t *testing.T) {
+	ctx := context.Background()
+	counter := &recordingTokenCounter{} // 1 rune = 1 token
+	inv := agent.NewInvocation(
+		agent.WithInvocationRunOptions(agent.NewRunOptions(
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter)),
+		)),
+	)
+	collector := contextusage.Attach(inv, inv.RunOptions.ContextUsage, 1)
+	defer contextusage.Detach(inv)
+
+	userSummary := "[Summary] prev context"
+	skill1Body := "[Skill1Body]"
+	skill2Body := "[Skill2Body]"
+
+	collector.RecordText(model.ContextCategorySystemPrompt, "instruction", "", "sys")
+	collector.RecordText(model.ContextCategoryConversation, "session_summary", "user", userSummary)
+	collector.RecordMessages(model.ContextCategoryConversation, "history", "", []model.Message{
+		model.NewUserMessage("u1"),
+		model.NewToolMessage("tc-1", "skill_load", "ok1"),
+		model.NewToolMessage("tc-2", "skill_load", "ok2"),
+	})
+	collector.RecordToolResultInjection(model.ContextCategorySkillsMCPPlugin, "skills_loaded", "skill-1", "tc-1", skill1Body)
+	collector.RecordToolResultInjection(model.ContextCategorySkillsMCPPlugin, "skills_loaded", "skill-2", "tc-2", skill2Body)
+
+	req := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("sys"),
+			model.NewUserMessage(userSummary + "\n\nu1"),
+			model.NewToolMessage("tc-1", "skill_load", "ok1"+skill1Body),
+			model.NewToolMessage("tc-2", "skill_load", "ok2"+skill2Body),
+		},
+	}
+	before := collector.FinalizeBeforeModel(ctx, inv, &fakeModel{name: "m", contextWindow: 8192}, req)
+	require.NotNil(t, before)
+
+	// 场景 A：裁剪掉 tc-1（skill-1 所在轮次），保留 userSummary + tc-2（skill-2）。
+	req.Messages = []model.Message{
+		model.NewSystemMessage("sys"),
+		model.NewUserMessage(userSummary + "\n\nu1"),
+		model.NewToolMessage("tc-2", "skill_load", "ok2"+skill2Body),
+	}
+	after := collector.FinalizeAfterModel(ctx, req, &model.Response{Done: true})
+	require.True(t, after.Tailored)
+
+	// skill-1 应被移除，仅剩 skill-2。
+	require.Equal(t, len([]rune(skill2Body)), after.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	// 非 system 总 rune 数 = len(userSummary+"\n\nu1") + len("ok2"+skill2Body)
+	// 其中 skill2Body 归入 skills_mcp_plugin，其余全部归入 conversation（含 userSummary + history，且不重复计算）。
+	expectedNonSys := len([]rune(userSummary+"\n\nu1")) + len([]rune("ok2"+skill2Body))
+	expectedConv := expectedNonSys - len([]rune(skill2Body))
+	require.Equal(t, expectedConv, after.Categories[model.ContextCategoryConversation].EstimatedTokens)
+
+	// 场景 B：等长内容替换（消息数、字节数、首尾角色完全一致）仍能触发 Tailored=true。
+	inv2 := agent.NewInvocation(
+		agent.WithInvocationRunOptions(agent.NewRunOptions(
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(counter)),
+		)),
+	)
+	c2 := contextusage.Attach(inv2, inv2.RunOptions.ContextUsage, 1)
+	defer contextusage.Detach(inv2)
+	c2.RecordMessages(model.ContextCategoryConversation, "history", "", []model.Message{model.NewUserMessage("abcd")})
+	req2 := &model.Request{Messages: []model.Message{model.NewUserMessage("abcd")}}
+	_ = c2.FinalizeBeforeModel(ctx, inv2, &fakeModel{name: "m", contextWindow: 8192}, req2)
+	req2.Messages[0].Content = "wxyz" // 等长替换
+	after2 := c2.FinalizeAfterModel(ctx, req2, &model.Response{Done: true})
+	require.True(t, after2.Tailored)
+}
+
+// R5 基准测试：未开启统计时 FromInvocation 为无锁 0 分配快速路径。
+func BenchmarkFromInvocation_Disabled(b *testing.B) {
+	inv := agent.NewInvocation()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if c := contextusage.FromInvocation(inv); c != nil {
+			b.Fatal("expected nil collector")
+		}
+	}
 }

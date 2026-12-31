@@ -11,7 +11,6 @@ package tool
 
 import (
 	"context"
-	"fmt"
 )
 
 // Source 标识工具的来源分类，用于可观测性与上下文窗口占用归因。
@@ -77,49 +76,58 @@ func MetadataOf(t Tool) ToolMetadata {
 	return ToolMetadata{}
 }
 
-// WithMetadata 为任意工具附加显式 ToolMetadata，同时透传 CallableTool、StreamableTool 及常用可选行为接口。
+// WithMetadata 为任意工具附加显式 ToolMetadata，并严格保持与底层工具一致的接口能力
+// （仅声明 / 仅 CallableTool / 仅 StreamableTool / 同时支持两者）以及流式偏好与可选行为接口。
 func WithMetadata(t Tool, meta ToolMetadata) Tool {
 	if t == nil {
 		return nil
 	}
-	return &metadataWrappedTool{
+	base := metadataToolBase{
 		original: t,
 		meta:     meta,
 	}
+	callable, isCallable := t.(CallableTool)
+	streamable, isStreamable := t.(StreamableTool)
+	switch {
+	case isCallable && isStreamable:
+		return &metadataCallableStreamableTool{
+			metadataToolBase: base,
+			callable:         callable,
+			streamable:       streamable,
+		}
+	case isCallable:
+		return &metadataCallableTool{
+			metadataToolBase: base,
+			callable:         callable,
+		}
+	case isStreamable:
+		return &metadataStreamableTool{
+			metadataToolBase: base,
+			streamable:       streamable,
+		}
+	default:
+		return &base
+	}
 }
 
-type metadataWrappedTool struct {
+type metadataToolBase struct {
 	original Tool
 	meta     ToolMetadata
 }
 
-func (w *metadataWrappedTool) Declaration() *Declaration {
+func (w *metadataToolBase) Declaration() *Declaration {
 	return w.original.Declaration()
 }
 
-func (w *metadataWrappedTool) ToolMetadata() ToolMetadata {
+func (w *metadataToolBase) ToolMetadata() ToolMetadata {
 	return w.meta
 }
 
-func (w *metadataWrappedTool) Original() Tool {
+func (w *metadataToolBase) Original() Tool {
 	return w.original
 }
 
-func (w *metadataWrappedTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
-	if callable, ok := w.original.(CallableTool); ok {
-		return callable.Call(ctx, jsonArgs)
-	}
-	return nil, fmt.Errorf("tool is not callable")
-}
-
-func (w *metadataWrappedTool) StreamableCall(ctx context.Context, jsonArgs []byte) (*StreamReader, error) {
-	if streamable, ok := w.original.(StreamableTool); ok {
-		return streamable.StreamableCall(ctx, jsonArgs)
-	}
-	return nil, fmt.Errorf("tool is not streamable")
-}
-
-func (w *metadataWrappedTool) SkipSummarization() bool {
+func (w *metadataToolBase) SkipSummarization() bool {
 	type skipper interface{ SkipSummarization() bool }
 	if s, ok := w.original.(skipper); ok {
 		return s.SkipSummarization()
@@ -127,10 +135,52 @@ func (w *metadataWrappedTool) SkipSummarization() bool {
 	return false
 }
 
-func (w *metadataWrappedTool) LongRunning() bool {
+func (w *metadataToolBase) LongRunning() bool {
 	type longRunner interface{ LongRunning() bool }
 	if lr, ok := w.original.(longRunner); ok {
 		return lr.LongRunning()
 	}
 	return false
+}
+
+// StreamInner 透传底层工具的流式执行偏好（如 AgentTool.StreamInner）。
+// 若底层工具未实现该接口，则返回 true 以保持与未包装时一致的默认流式选择逻辑。
+func (w *metadataToolBase) StreamInner() bool {
+	type streamPref interface{ StreamInner() bool }
+	if p, ok := w.original.(streamPref); ok {
+		return p.StreamInner()
+	}
+	return true
+}
+
+type metadataCallableTool struct {
+	metadataToolBase
+	callable CallableTool
+}
+
+func (w *metadataCallableTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
+	return w.callable.Call(ctx, jsonArgs)
+}
+
+type metadataStreamableTool struct {
+	metadataToolBase
+	streamable StreamableTool
+}
+
+func (w *metadataStreamableTool) StreamableCall(ctx context.Context, jsonArgs []byte) (*StreamReader, error) {
+	return w.streamable.StreamableCall(ctx, jsonArgs)
+}
+
+type metadataCallableStreamableTool struct {
+	metadataToolBase
+	callable   CallableTool
+	streamable StreamableTool
+}
+
+func (w *metadataCallableStreamableTool) Call(ctx context.Context, jsonArgs []byte) (any, error) {
+	return w.callable.Call(ctx, jsonArgs)
+}
+
+func (w *metadataCallableStreamableTool) StreamableCall(ctx context.Context, jsonArgs []byte) (*StreamReader, error) {
+	return w.streamable.StreamableCall(ctx, jsonArgs)
 }

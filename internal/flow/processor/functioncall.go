@@ -1883,11 +1883,22 @@ func (f *FunctionCallResponseProcessor) executeTool(
 	eventChan chan<- *event.Event,
 ) (context.Context, any, bool, error) {
 	// originalTool refers to the actual underlying tool used to determine
-	// whether streaming is supported. If tl is a NamedTool, use its
-	// inner original tool instead of the wrapper itself.
+	// whether streaming is supported. Unwrap any wrapper (such as NamedTool
+	// or tool.WithMetadata) that exposes Original() tool.Tool.
 	originalTool := tl
-	if nameTool, ok := tl.(*itool.NamedTool); ok {
-		originalTool = nameTool.Original()
+	type originalToolUnwrapper interface {
+		Original() tool.Tool
+	}
+	for {
+		unwrapper, ok := originalTool.(originalToolUnwrapper)
+		if !ok {
+			break
+		}
+		next := unwrapper.Original()
+		if next == nil || next == originalTool {
+			break
+		}
+		originalTool = next
 	}
 	// Prefer streaming execution if the tool supports it.
 	if isStreamable(originalTool) {

@@ -13,17 +13,18 @@ package contextusage
 
 import (
 	"context"
+	"encoding/binary"
+	"hash/fnv"
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 )
-
-const collectorStateKey = "__trpc_agent_internal_context_usage_collector__"
 
 type entryKind int
 
@@ -38,30 +39,39 @@ type rawEntry struct {
 	category model.ContextCategory
 	source   string
 	detail   string
+	toolID   string
 	text     string
 	messages []model.Message
 }
 
-type messagesFingerprint struct {
-	count      int
-	totalBytes int
-	firstRole  model.Role
-	lastRole   model.Role
+type trackedToolInjection struct {
+	category model.ContextCategory
+	source   string
+	detail   string
+	toolID   string
+	text     string
+	tokens   int
+}
+
+type trackedUserSummary struct {
+	text   string
+	tokens int
 }
 
 // Collector 用于在单次 LLM 调用步骤内收集各阶段的上下文增量贡献并生成最终统计快照。
 type Collector struct {
-	mu           sync.Mutex
-	cfg          agent.ContextUsageConfig
-	callIndex    int
-	entries      []rawEntry
-	beforeSnap   *model.ContextWindowUsage
-	fingerprint  messagesFingerprint
-	toolInjToken int
-	finalized    bool
+	mu            sync.Mutex
+	cfg           agent.ContextUsageConfig
+	callIndex     int
+	entries       []rawEntry
+	beforeSnap    *model.ContextWindowUsage
+	fingerprint   uint64
+	toolInjects   []trackedToolInjection
+	userSummaries []trackedUserSummary
+	finalized     bool
 }
 
-// Attach 创建新的 Collector 并挂载到 Invocation 上，仅在启用追踪时生效。
+// Attach 创建新的 Collector 并以无锁原子指针挂载到 Invocation 上，仅在启用追踪时生效。
 func Attach(inv *agent.Invocation, cfg agent.ContextUsageConfig, callIndex int) *Collector {
 	if inv == nil || !cfg.Enabled {
 		return nil
@@ -70,19 +80,20 @@ func Attach(inv *agent.Invocation, cfg agent.ContextUsageConfig, callIndex int) 
 		cfg:       cfg,
 		callIndex: callIndex,
 	}
-	inv.SetState(collectorStateKey, c)
+	inv.SetContextUsageCollector(c)
 	return c
 }
 
-// FromInvocation 从 Invocation 中获取当前生效的 Collector；未开启追踪时返回 nil。
+// FromInvocation 以无锁方式从 Invocation 中获取当前生效的 Collector；未开启追踪时零开销返回 nil。
 func FromInvocation(inv *agent.Invocation) *Collector {
 	if inv == nil {
 		return nil
 	}
-	c, ok := agent.GetStateValue[*Collector](inv, collectorStateKey)
-	if !ok {
+	raw := inv.ContextUsageCollector()
+	if raw == nil {
 		return nil
 	}
+	c, _ := raw.(*Collector)
 	return c
 }
 
@@ -91,7 +102,7 @@ func Detach(inv *agent.Invocation) {
 	if inv == nil {
 		return
 	}
-	inv.DeleteState(collectorStateKey)
+	inv.SetContextUsageCollector(nil)
 }
 
 // Config 返回当前 Collector 生效的 ContextUsageConfig。
@@ -162,8 +173,14 @@ func (c *Collector) RecordMessages(cat model.ContextCategory, source, detail str
 }
 
 // RecordToolResultInjection 记录注入到既有工具返回消息中的增量文本（例如 SkillsLoadedContentInToolResults 模式）。
-// 该增量会计入指定的 cat/source，并从 conversation_messages/history 中扣除，避免重复统计。
-func (c *Collector) RecordToolResultInjection(cat model.ContextCategory, source, detail, addedText string) {
+// toolID 用于在模型侧触发 EnableTokenTailoring 裁剪后判断该工具消息是否仍被保留。
+func (c *Collector) RecordToolResultInjection(
+	cat model.ContextCategory,
+	source string,
+	detail string,
+	toolID string,
+	addedText string,
+) {
 	if c == nil || addedText == "" {
 		return
 	}
@@ -174,20 +191,19 @@ func (c *Collector) RecordToolResultInjection(cat model.ContextCategory, source,
 		category: cat,
 		source:   source,
 		detail:   detail,
+		toolID:   toolID,
 		text:     addedText,
 	})
 }
 
-// RequestSnapshot 记录 BeforeModel 插件执行前的轻量请求状态，用于在不拷贝整个请求的情况下计算插件增量。
+// RequestSnapshot 记录 BeforeModel 插件执行前的轻量请求状态，用于精确提取插件增量文本。
 type RequestSnapshot struct {
-	msgCount  int
-	sysIndex  int
-	sysLen    int
-	sysPrefix string
-	sysSuffix string
+	msgCount   int
+	sysIndex   int
+	sysContent string
 }
 
-// SnapshotRequest 在插件 BeforeModel 回调执行前采集轻量请求快照。
+// SnapshotRequest 在插件 BeforeModel 回调执行前采集轻量请求快照（string 仅复制 16 字节头，无堆拷贝）。
 func SnapshotRequest(req *model.Request) RequestSnapshot {
 	if req == nil {
 		return RequestSnapshot{}
@@ -199,14 +215,14 @@ func SnapshotRequest(req *model.Request) RequestSnapshot {
 	for i := range req.Messages {
 		if req.Messages[i].Role == model.RoleSystem {
 			snap.sysIndex = i
-			snap.sysLen = len(req.Messages[i].Content)
+			snap.sysContent = req.Messages[i].Content
 			break
 		}
 	}
 	return snap
 }
 
-// RecordPluginDelta 根据前后快照对比，将 BeforeModel 插件对请求消息的增量修改归因到对应分类。
+// RecordPluginDelta 根据前后快照对比，将 BeforeModel 插件对请求消息的增量修改精确归因到对应分类。
 func (c *Collector) RecordPluginDelta(
 	pluginName string,
 	category model.ContextCategory,
@@ -236,24 +252,64 @@ func (c *Collector) RecordPluginDelta(
 		return
 	}
 
-	// 场景 2：插件扩展了既有系统消息的内容。
+	// 场景 2：插件修改了既有系统消息的内容。
 	if before.sysIndex >= 0 && before.sysIndex < len(req.Messages) &&
 		req.Messages[before.sysIndex].Role == model.RoleSystem {
-		afterLen := len(req.Messages[before.sysIndex].Content)
-		if afterLen > before.sysLen {
-			delta := afterLen - before.sysLen
-			content := req.Messages[before.sysIndex].Content
-			// 提取与增量字节长度匹配的片段用于本地 Token 估算（兼容前置插入或尾部追加两种写法）。
-			added := content[:delta]
-			if strings.HasPrefix(added, "\n\n") || !strings.HasSuffix(content, added) {
-				added = strings.TrimSpace(added)
-			}
-			if added == "" && delta <= len(content) {
-				added = content[len(content)-delta:]
-			}
+		after := req.Messages[before.sysIndex].Content
+		if after == before.sysContent {
+			return
+		}
+		added := extractInsertedText(before.sysContent, after)
+		if added != "" {
 			c.RecordText(category, source, pluginName, added)
 		}
 	}
+}
+
+// extractInsertedText 按 UTF-8 rune 边界精确提取 after 相对 before 新增的文本片段，
+// 支持末尾追加、头部前置、中间插入或替换场景。
+func extractInsertedText(before, after string) string {
+	if after == "" || after == before {
+		return ""
+	}
+	if before == "" {
+		return strings.TrimSpace(after)
+	}
+	if strings.HasPrefix(after, before) {
+		return strings.TrimSpace(after[len(before):])
+	}
+	if strings.HasSuffix(after, before) {
+		return strings.TrimSpace(after[:len(after)-len(before)])
+	}
+
+	// 一般情况（中间插入或局部替换）：按完整 UTF-8 rune 找公共前缀与公共后缀。
+	prefixBytes := 0
+	for prefixBytes < len(before) && prefixBytes < len(after) {
+		rb, sb := utf8.DecodeRuneInString(before[prefixBytes:])
+		ra, sa := utf8.DecodeRuneInString(after[prefixBytes:])
+		if rb != ra || sb != sa {
+			break
+		}
+		prefixBytes += sb
+	}
+
+	suffixBytes := 0
+	remBefore := len(before) - prefixBytes
+	remAfter := len(after) - prefixBytes
+	for suffixBytes < remBefore && suffixBytes < remAfter {
+		rb, sb := utf8.DecodeLastRuneInString(before[:len(before)-suffixBytes])
+		ra, sa := utf8.DecodeLastRuneInString(after[:len(after)-suffixBytes])
+		if rb != ra || sb != sa {
+			break
+		}
+		suffixBytes += sb
+	}
+
+	end := len(after) - suffixBytes
+	if end <= prefixBytes {
+		return ""
+	}
+	return strings.TrimSpace(after[prefixBytes:end])
 }
 
 // FinalizeBeforeModel 在全部 RequestProcessor 和 BeforeModel 回调完成后生成调用前的估算快照。
@@ -281,8 +337,8 @@ func (c *Collector) FinalizeBeforeModel(
 	}
 
 	segments := make([]model.ContextSegment, 0, len(c.entries)+len(req.Tools))
-	toolResultInjTokens := 0
-	hasHistorySegment := false
+	c.toolInjects = c.toolInjects[:0]
+	c.userSummaries = c.userSummaries[:0]
 
 	for _, e := range c.entries {
 		var tokens int
@@ -294,6 +350,13 @@ func (c *Collector) FinalizeBeforeModel(
 			})
 			if err == nil {
 				tokens = t
+			}
+			if tokens > 0 && e.category == model.ContextCategoryConversation &&
+				e.source == "session_summary" && e.detail == "user" {
+				c.userSummaries = append(c.userSummaries, trackedUserSummary{
+					text:   e.text,
+					tokens: tokens,
+				})
 			}
 		case entryKindMessages:
 			if len(e.messages) > 0 {
@@ -309,14 +372,20 @@ func (c *Collector) FinalizeBeforeModel(
 			})
 			if err == nil {
 				tokens = t
-				toolResultInjTokens += t
+			}
+			if tokens > 0 {
+				c.toolInjects = append(c.toolInjects, trackedToolInjection{
+					category: e.category,
+					source:   e.source,
+					detail:   e.detail,
+					toolID:   e.toolID,
+					text:     e.text,
+					tokens:   tokens,
+				})
 			}
 		}
 		if tokens <= 0 {
 			continue
-		}
-		if e.category == model.ContextCategoryConversation && e.source == "history" {
-			hasHistorySegment = true
 		}
 		segments = append(segments, model.ContextSegment{
 			Category:        e.category,
@@ -324,22 +393,6 @@ func (c *Collector) FinalizeBeforeModel(
 			Detail:          e.detail,
 			EstimatedTokens: tokens,
 		})
-	}
-
-	// 从 history 中扣除已物化到 tool result 里的 Skill 正文 Token，避免重复统计。
-	if toolResultInjTokens > 0 && hasHistorySegment {
-		remaining := toolResultInjTokens
-		for i := len(segments) - 1; i >= 0 && remaining > 0; i-- {
-			if segments[i].Category == model.ContextCategoryConversation && segments[i].Source == "history" {
-				if segments[i].EstimatedTokens >= remaining {
-					segments[i].EstimatedTokens -= remaining
-					remaining = 0
-				} else {
-					remaining -= segments[i].EstimatedTokens
-					segments[i].EstimatedTokens = 0
-				}
-			}
-		}
 	}
 
 	// 兜底逻辑：若未经过标准 Processor 埋点但请求中存在消息，则按消息角色直接归类统计。
@@ -367,12 +420,11 @@ func (c *Collector) FinalizeBeforeModel(
 
 	c.beforeSnap = usage.Clone()
 	c.fingerprint = computeFingerprint(req.Messages)
-	c.toolInjToken = toolResultInjTokens
 	return usage
 }
 
 // FinalizeAfterModel 在收到模型响应后完成最终快照构建：
-// 1. 检测模型适配器内部是否触发了 EnableTokenTailoring 裁剪，并在必要时重算对话消息分段；
+// 1. 通过内容哈希指纹检测模型适配器内部是否触发了 EnableTokenTailoring 裁剪，并在必要时精确重算留存分段；
 // 2. 结合模型真实返回的 Usage.PromptTokens 执行对齐校准。
 func (c *Collector) FinalizeAfterModel(
 	ctx context.Context,
@@ -388,7 +440,7 @@ func (c *Collector) FinalizeAfterModel(
 	usage := c.beforeSnap.Clone()
 	usage.Phase = model.ContextUsagePhaseAfterModel
 
-	// 检测模型适配器是否在 GenerateContent 内部原地裁剪了 req.Messages。
+	// 通过全量消息内容 FNV-1a 哈希检测模型适配器是否在 GenerateContent 内部修改了 req.Messages。
 	if req != nil {
 		afterFP := computeFingerprint(req.Messages)
 		if afterFP != c.fingerprint {
@@ -425,11 +477,23 @@ func (c *Collector) recomputeTailoredConversation(
 		counter = model.NewSimpleTokenCounter()
 	}
 
-	// Token Tailoring 策略始终保留头部系统消息，仅裁剪非 system 的对话轮次。
+	// Token Tailoring 策略保留头部系统消息，仅裁剪非 system 的对话轮次。
 	nonSys := make([]model.Message, 0, len(messages))
+	survivingToolMsgs := make(map[string]string)
+	var survivingUserContents []string
+	var survivingToolContents []string
 	for _, msg := range messages {
-		if msg.Role != model.RoleSystem {
-			nonSys = append(nonSys, msg)
+		if msg.Role == model.RoleSystem {
+			continue
+		}
+		nonSys = append(nonSys, msg)
+		if msg.Role == model.RoleTool {
+			if msg.ToolID != "" {
+				survivingToolMsgs[msg.ToolID] = msg.Content
+			}
+			survivingToolContents = append(survivingToolContents, msg.Content)
+		} else if msg.Role == model.RoleUser {
+			survivingUserContents = append(survivingUserContents, msg.Content)
 		}
 	}
 
@@ -439,30 +503,100 @@ func (c *Collector) recomputeTailoredConversation(
 			tailoredTokens = t
 		}
 	}
-	if c.toolInjToken > 0 && tailoredTokens > c.toolInjToken {
-		tailoredTokens -= c.toolInjToken
+
+	// 计算哪些 tool-result 注入的 Skill 正文仍留在裁剪后的消息中，
+	// 仅保留仍存留的注入分段并从 tailoredTokens 中扣除对应 Token，避免重复统计或残留已被裁掉的 Skill。
+	type segKey struct {
+		cat    model.ContextCategory
+		source string
+		detail string
+	}
+	injectedTotals := make(map[segKey]int, len(c.toolInjects))
+	survivingInjected := make(map[segKey]int, len(c.toolInjects))
+	survivingInjectTokens := 0
+	for _, inj := range c.toolInjects {
+		k := segKey{cat: inj.category, source: inj.source, detail: inj.detail}
+		injectedTotals[k] += inj.tokens
+
+		survived := false
+		if inj.toolID != "" {
+			if content, ok := survivingToolMsgs[inj.toolID]; ok && strings.Contains(content, inj.text) {
+				survived = true
+			}
+		} else {
+			for _, tc := range survivingToolContents {
+				if strings.Contains(tc, inj.text) {
+					survived = true
+					break
+				}
+			}
+		}
+		if survived {
+			survivingInjected[k] += inj.tokens
+			survivingInjectTokens += inj.tokens
+		}
 	}
 
-	// 保留非对话分段以及注入在系统消息中的摘要/记忆/召回分段，将可被裁剪的对话历史替换为裁剪后的实际统计值。
+	// 计算用户模式注入的 session_summary 是否仍留存在裁剪后的用户消息中。
+	survivingUserSummaryTokens := 0
+	for _, us := range c.userSummaries {
+		for _, uc := range survivingUserContents {
+			if strings.Contains(uc, us.text) {
+				survivingUserSummaryTokens += us.tokens
+				break
+			}
+		}
+	}
+
 	kept := make([]model.ContextSegment, 0, len(usage.Segments))
 	for _, seg := range usage.Segments {
-		if seg.Category == model.ContextCategoryConversation &&
-			seg.Source != "preload_memory" &&
-			seg.Source != "session_summary" &&
-			seg.Source != "preload_session_recall" {
+		if seg.Category == model.ContextCategoryConversation {
+			// 仅保留位于系统消息中的记忆、召回及 system 模式摘要；
+			// user 模式摘要与历史轮次按裁剪后实际留存情况重新归因。
+			if seg.Source == "preload_memory" ||
+				seg.Source == "preload_session_recall" ||
+				(seg.Source == "session_summary" && seg.Detail != "user") {
+				kept = append(kept, seg)
+			}
 			continue
+		}
+		// 若分段包含 tool-result 注入内容，将已被裁掉的注入量扣除。
+		k := segKey{cat: seg.Category, source: seg.Source, detail: seg.Detail}
+		if origInj, ok := injectedTotals[k]; ok {
+			dropped := origInj - survivingInjected[k]
+			if dropped > 0 {
+				seg.EstimatedTokens -= dropped
+			}
+			if seg.EstimatedTokens <= 0 {
+				continue
+			}
 		}
 		kept = append(kept, seg)
 	}
-	if tailoredTokens > 0 {
+
+	if survivingUserSummaryTokens > 0 {
+		kept = append(kept, model.ContextSegment{
+			Category:        model.ContextCategoryConversation,
+			Source:          "session_summary",
+			Detail:          "user",
+			EstimatedTokens: survivingUserSummaryTokens,
+		})
+	}
+
+	// 从非 system 消息总 Token 中扣除已单独归因的留存 Skill 注入与留存 user 模式摘要，剩余部分归入 history。
+	historyTokens := tailoredTokens - survivingInjectTokens - survivingUserSummaryTokens
+	if historyTokens < 0 {
+		historyTokens = 0
+	}
+	if historyTokens > 0 {
 		kept = append(kept, model.ContextSegment{
 			Category:        model.ContextCategoryConversation,
 			Source:          "history",
 			Detail:          "tailored",
-			EstimatedTokens: tailoredTokens,
+			EstimatedTokens: historyTokens,
 		})
 	}
-	usage.Segments = kept
+	usage.Segments = mergeSegments(kept)
 }
 
 func appendFallbackMessageSegments(
@@ -568,7 +702,6 @@ func mergeSegments(in []model.ContextSegment) []model.ContextSegment {
 		source string
 		detail string
 	}
-	order := make([]segKey, 0, len(in))
 	index := make(map[segKey]int, len(in))
 	out := make([]model.ContextSegment, 0, len(in))
 	for _, seg := range in {
@@ -581,10 +714,8 @@ func mergeSegments(in []model.ContextSegment) []model.ContextSegment {
 			continue
 		}
 		index[k] = len(out)
-		order = append(order, k)
 		out = append(out, seg)
 	}
-	_ = order
 	return out
 }
 
@@ -602,18 +733,47 @@ func resolveContextWindow(inv *agent.Invocation, callModel model.Model) int {
 	return 0
 }
 
-func computeFingerprint(messages []model.Message) messagesFingerprint {
-	fp := messagesFingerprint{count: len(messages)}
-	if len(messages) == 0 {
-		return fp
+// computeFingerprint 对消息序列计算 64 位 FNV-1a 内容指纹，用于精确检测任意长度/内容修改。
+func computeFingerprint(messages []model.Message) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	writeLen := func(n int) {
+		binary.LittleEndian.PutUint64(buf[:], uint64(n))
+		_, _ = h.Write(buf[:])
 	}
-	fp.firstRole = messages[0].Role
-	fp.lastRole = messages[len(messages)-1].Role
-	for i := range messages {
-		fp.totalBytes += len(messages[i].Content) + len(messages[i].ReasoningContent)
-		for j := range messages[i].ToolCalls {
-			fp.totalBytes += len(messages[i].ToolCalls[j].Function.Arguments)
+	writeStr := func(s string) {
+		writeLen(len(s))
+		if len(s) > 0 {
+			_, _ = h.Write([]byte(s))
 		}
 	}
-	return fp
+	writeLen(len(messages))
+	for i := range messages {
+		m := &messages[i]
+		writeStr(string(m.Role))
+		writeStr(m.Content)
+		writeStr(m.ReasoningContent)
+		writeStr(m.ToolID)
+		writeStr(m.ToolName)
+		writeLen(len(m.ContentParts))
+		for j := range m.ContentParts {
+			p := &m.ContentParts[j]
+			writeStr(string(p.Type))
+			if p.Text != nil {
+				writeStr(*p.Text)
+			}
+		}
+		writeLen(len(m.ToolCalls))
+		for j := range m.ToolCalls {
+			tc := &m.ToolCalls[j]
+			writeStr(tc.ID)
+			writeStr(tc.Type)
+			writeStr(tc.Function.Name)
+			writeLen(len(tc.Function.Arguments))
+			if len(tc.Function.Arguments) > 0 {
+				_, _ = h.Write(tc.Function.Arguments)
+			}
+		}
+	}
+	return h.Sum64()
 }

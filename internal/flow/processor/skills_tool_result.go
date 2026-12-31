@@ -246,6 +246,7 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 				model.ContextCategorySkillsMCPPlugin,
 				"skills_loaded",
 				skillName,
+				msg.ToolID,
 				added,
 			)
 		}

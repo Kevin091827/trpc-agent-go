@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -141,6 +142,10 @@ type Invocation struct {
 	// Can be used by callbacks, middleware, or any invocation-scoped logic.
 	state   map[string]any
 	stateMu sync.RWMutex
+
+	// contextUsageCollector 保存当前单次 LLM 调用活跃的上下文用量收集器指针，
+	// 未开启统计时为 nil，供热路径无锁快速跳过。
+	contextUsageCollector atomic.Pointer[any]
 
 	// MaxLLMCalls is an optional upper bound on the number of LLM calls
 	// allowed for this invocation. When the value is:

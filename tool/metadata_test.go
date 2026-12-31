@@ -92,3 +92,69 @@ func TestFunctionToolMetadata(t *testing.T) {
 		Group:  "docs",
 	}, tool.MetadataOf(customTool))
 }
+
+type streamOnlyStubTool struct {
+	name string
+}
+
+func (s *streamOnlyStubTool) Declaration() *tool.Declaration {
+	return &tool.Declaration{Name: s.name, Description: "stream-only"}
+}
+
+func (s *streamOnlyStubTool) StreamableCall(_ context.Context, _ []byte) (*tool.StreamReader, error) {
+	stream := tool.NewStream(1)
+	stream.Writer.Send(tool.StreamChunk{Content: "stream-ok"}, nil)
+	stream.Writer.Close()
+	return stream.Reader, nil
+}
+
+type dualStubTool struct {
+	name        string
+	streamInner bool
+}
+
+func (d *dualStubTool) Declaration() *tool.Declaration {
+	return &tool.Declaration{Name: d.name, Description: "dual"}
+}
+
+func (d *dualStubTool) Call(_ context.Context, _ []byte) (any, error) {
+	return "sync-ok", nil
+}
+
+func (d *dualStubTool) StreamableCall(_ context.Context, _ []byte) (*tool.StreamReader, error) {
+	stream := tool.NewStream(1)
+	stream.Writer.Send(tool.StreamChunk{Content: "stream-ok"}, nil)
+	stream.Writer.Close()
+	return stream.Reader, nil
+}
+
+func (d *dualStubTool) StreamInner() bool { return d.streamInner }
+
+// R1 回归测试：验证 tool.WithMetadata 严格保持与底层工具一致的接口能力与流式偏好。
+func TestToolMetadata_PreservesInterfaceCapabilities(t *testing.T) {
+	meta := tool.ToolMetadata{Source: tool.SourcePlugin, Group: "ext"}
+
+	// 1. 仅同步工具：包装后满足 CallableTool，但不满足 StreamableTool。
+	callableOnly := tool.WithMetadata(&stubTool{name: "sync_only"}, meta)
+	_, okCallable := callableOnly.(tool.CallableTool)
+	_, okStreamable := callableOnly.(tool.StreamableTool)
+	require.True(t, okCallable)
+	require.False(t, okStreamable)
+
+	// 2. 仅流式工具：包装后满足 StreamableTool，但不满足 CallableTool。
+	streamOnly := tool.WithMetadata(&streamOnlyStubTool{name: "stream_only"}, meta)
+	_, okCallable = streamOnly.(tool.CallableTool)
+	_, okStreamable = streamOnly.(tool.StreamableTool)
+	require.False(t, okCallable)
+	require.True(t, okStreamable)
+
+	// 3. 双接口且关闭流式偏好：包装后保留双接口且 StreamInner() 返回 false。
+	dualOff := tool.WithMetadata(&dualStubTool{name: "dual_off", streamInner: false}, meta)
+	_, okCallable = dualOff.(tool.CallableTool)
+	_, okStreamable = dualOff.(tool.StreamableTool)
+	require.True(t, okCallable)
+	require.True(t, okStreamable)
+	pref, okPref := dualOff.(interface{ StreamInner() bool })
+	require.True(t, okPref)
+	require.False(t, pref.StreamInner())
+}

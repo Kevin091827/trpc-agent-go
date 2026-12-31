@@ -693,7 +693,7 @@ func (f *Flow) processStreamingResponses(
 		if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
 			!collector.IsFinalized() &&
 			response != nil && !response.IsPartial &&
-			(response.Done || (response.Usage != nil && response.Usage.PromptTokens > 0)) {
+			(response.Done || response.IsToolCallResponse() || (response.Usage != nil && response.Usage.PromptTokens > 0)) {
 			finalizedContextUsage = collector.FinalizeAfterModel(ctx, llmRequest, response)
 			if finalizedContextUsage != nil {
 				agent.RecordContextUsage(eventInvocation, finalizedContextUsage)
@@ -806,6 +806,25 @@ func (f *Flow) processStreamingResponses(
 		}
 		return true
 	})
+	// 兜底：若响应流结束仍未触发最终快照（如无 Done/ToolCall/Usage 的非标准模型响应），
+	// 确保本次 LLM 调用仍产出且仅产出一次最终快照。
+	if err == nil {
+		eventInvocation := invocation
+		if eventInvocation == nil {
+			eventInvocation = currentInvocation
+		}
+		if collector := contextusage.FromInvocation(eventInvocation); collector != nil && !collector.IsFinalized() {
+			if fallbackUsage := collector.FinalizeAfterModel(ctx, llmRequest, nil); fallbackUsage != nil {
+				agent.RecordContextUsage(eventInvocation, fallbackUsage)
+				if currentInvocation != nil && currentInvocation != eventInvocation {
+					agent.RecordContextUsage(currentInvocation, fallbackUsage)
+				}
+				if cb := collector.Config().Callback; cb != nil {
+					cb(ctx, fallbackUsage.Clone())
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1424,12 +1443,6 @@ func shouldSyncCompactContext(
 	tokens, err := counter.CountTokensRange(ctx, req.Messages, 0, len(req.Messages))
 	if err != nil {
 		return false
-	}
-	if len(req.Tools) > 0 {
-		toolTokens, err := model.CountToolsTokens(ctx, counter, req.Tools)
-		if err == nil {
-			tokens += toolTokens
-		}
 	}
 
 	threshold := contextCompactionThreshold(inv, ratio)
