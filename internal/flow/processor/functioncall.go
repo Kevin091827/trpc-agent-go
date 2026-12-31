@@ -1882,30 +1882,19 @@ func (f *FunctionCallResponseProcessor) executeTool(
 	tl tool.Tool,
 	eventChan chan<- *event.Event,
 ) (context.Context, any, bool, error) {
-	// originalTool refers to the actual underlying tool used to determine
-	// whether streaming is supported. Unwrap any wrapper (such as NamedTool
-	// or tool.WithMetadata) that exposes Original() tool.Tool.
-	originalTool := tl
-	type originalToolUnwrapper interface {
-		Original() tool.Tool
-	}
-	for {
-		unwrapper, ok := originalTool.(originalToolUnwrapper)
-		if !ok {
-			break
+	// Prefer streaming execution only when the actual outer tool (tl)
+	// implements StreamableTool, does not opt out via StreamInner() == false,
+	// and (for transparent NamedTool wrappers) the wrapped tool is also streamable.
+	if streamable, ok := tl.(tool.StreamableTool); ok && isStreamable(tl) {
+		originalTool := tl
+		if nameTool, ok := tl.(*itool.NamedTool); ok {
+			originalTool = nameTool.Original()
 		}
-		next := unwrapper.Original()
-		if next == nil || next == originalTool {
-			break
+		if isStreamable(originalTool) {
+			return f.executeStreamableTool(
+				ctx, invocation, toolCall, streamable, eventChan,
+			)
 		}
-		originalTool = next
-	}
-	// Prefer streaming execution if the tool supports it.
-	if isStreamable(originalTool) {
-		// Safe to cast since isStreamable checks for StreamableTool.
-		return f.executeStreamableTool(
-			ctx, invocation, toolCall, tl.(tool.StreamableTool), eventChan,
-		)
 	}
 	// Fallback to callable tool execution if supported.
 	if callable, ok := tl.(tool.CallableTool); ok {

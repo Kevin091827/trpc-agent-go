@@ -343,3 +343,282 @@ func TestContextUsageTracking_WrappedToolExecutionAndToolCallWithoutUsage(t *tes
 	require.Equal(t, 300, usages[1].PromptTokens)
 	require.Equal(t, 300, usages[1].UsedTokens)
 }
+
+type innerStreamableTool struct{}
+
+func (t *innerStreamableTool) Declaration() *tool.Declaration {
+	return &tool.Declaration{Name: "sync_facade_tool", Description: "inner streamable tool"}
+}
+
+func (t *innerStreamableTool) StreamableCall(_ context.Context, _ []byte) (*tool.StreamReader, error) {
+	stream := tool.NewStream(1)
+	stream.Writer.Send(tool.StreamChunk{Content: "should-not-stream"}, nil)
+	stream.Writer.Close()
+	return stream.Reader, nil
+}
+
+// syncFacadeTool 模拟自定义包装器：暴露 Original() 指向流式工具，但外层仅实现 CallableTool。
+type syncFacadeTool struct {
+	inner tool.Tool
+}
+
+func (s *syncFacadeTool) Declaration() *tool.Declaration { return s.inner.Declaration() }
+func (s *syncFacadeTool) Original() tool.Tool            { return s.inner }
+func (s *syncFacadeTool) Call(_ context.Context, _ []byte) (any, error) {
+	return "sync-facade-ok", nil
+}
+
+type singleCallSyncFacadeModel struct {
+	step int
+}
+
+func (m *singleCallSyncFacadeModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	m.step++
+	ch := make(chan *model.Response, 1)
+	if m.step == 1 {
+		ch <- &model.Response{
+			ID:     "resp-facade-1",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   false,
+			Choices: []model.Choice{{
+				Index: 0,
+				Message: model.Message{
+					Role: model.RoleAssistant,
+					ToolCalls: []model.ToolCall{{
+						ID:   "tc-facade",
+						Type: "function",
+						Function: model.FunctionDefinitionParam{
+							Name:      "sync_facade_tool",
+							Arguments: []byte(`{}`),
+						},
+					}},
+				},
+			}},
+		}
+	} else {
+		ch <- &model.Response{
+			ID:     "resp-facade-2",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Choices: []model.Choice{{
+				Index:   0,
+				Message: model.NewAssistantMessage("finished"),
+			}},
+		}
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *singleCallSyncFacadeModel) Info() model.Info {
+	return model.Info{Name: "facade-model", ContextWindow: 8192}
+}
+
+// F1 回归测试：内层支持流式、外层仅实现 CallableTool 且暴露 Original() 时，执行同步 Call 不应 panic。
+func TestContextUsageTracking_SyncFacadeOverStreamableNoPanic(t *testing.T) {
+	ctx := context.Background()
+	facade := &syncFacadeTool{inner: &innerStreamableTool{}}
+	a := llmagent.New(
+		"assistant",
+		llmagent.WithInstruction("Call tool."),
+		llmagent.WithModel(&singleCallSyncFacadeModel{}),
+		llmagent.WithTools([]tool.Tool{facade}),
+	)
+	r := runner.NewRunner("test-app", a, runner.WithSessionService(inmemory.NewSessionService()))
+
+	// 即使未开启上下文统计，也必须正常执行且不 panic。
+	evCh, err := r.Run(ctx, "u1", "s-f1", model.NewUserMessage("go"))
+	require.NoError(t, err)
+
+	var sawToolResult bool
+	for ev := range evCh {
+		if ev.Response != nil && ev.Response.Error != nil {
+			t.Fatalf("unexpected error event: %v", ev.Response.Error.Message)
+		}
+		if ev.Response != nil && ev.Response.IsToolResultResponse() {
+			sawToolResult = true
+		}
+	}
+	require.True(t, sawToolResult)
+}
+
+type lateUsageModel struct {
+	step int
+}
+
+func (m *lateUsageModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	m.step++
+	if m.step == 1 {
+		ch := make(chan *model.Response, 2)
+		// 第一帧：非分片工具调用，无 Usage，Done=false。
+		ch <- &model.Response{
+			ID:     "resp-late-1",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   false,
+			Choices: []model.Choice{{
+				Index: 0,
+				Message: model.Message{
+					Role: model.RoleAssistant,
+					ToolCalls: []model.ToolCall{{
+						ID:   "tc-late",
+						Type: "function",
+						Function: model.FunctionDefinitionParam{
+							Name:      "noop_tool",
+							Arguments: []byte(`{}`),
+						},
+					}},
+				},
+			}},
+		}
+		// 第二帧：尾帧携带真实 PromptTokens=123。
+		ch <- &model.Response{
+			ID:     "resp-late-1",
+			Object: model.ObjectTypeChatCompletion,
+			Done:   true,
+			Usage:  &model.Usage{PromptTokens: 123, CompletionTokens: 5, TotalTokens: 128},
+		}
+		close(ch)
+		return ch, nil
+	}
+	ch := make(chan *model.Response, 1)
+	ch <- &model.Response{
+		ID:     "resp-late-2",
+		Object: model.ObjectTypeChatCompletion,
+		Done:   true,
+		Choices: []model.Choice{{
+			Index:   0,
+			Message: model.NewAssistantMessage("done"),
+		}},
+		Usage: &model.Usage{PromptTokens: 200, CompletionTokens: 5, TotalTokens: 205},
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *lateUsageModel) Info() model.Info {
+	return model.Info{Name: "late-usage-model", ContextWindow: 8192}
+}
+
+// F2 回归测试：工具调用先到、真实 Usage 尾帧后到时，回调、Invocation 历史和事件扩展均采纳真实 PromptTokens=123 且仅发布一次。
+func TestContextUsageTracking_LateUsageCalibration(t *testing.T) {
+	ctx := context.Background()
+	noopTool := function.NewFunctionTool(
+		func(_ context.Context, _ struct{}) (string, error) { return "ok", nil },
+		function.WithName("noop_tool"),
+		function.WithDescription("noop"),
+	)
+
+	var callbackUsages []*model.ContextWindowUsage
+	var invLatest *model.ContextWindowUsage
+	modelCallbacks := model.NewCallbacks().RegisterAfterModel(
+		func(ctx context.Context, _ *model.AfterModelArgs) (*model.AfterModelResult, error) {
+			if inv, ok := agent.InvocationFromContext(ctx); ok {
+				if u, found := agent.LatestContextUsage(inv); found {
+					invLatest = u
+				}
+			}
+			return nil, nil
+		},
+	)
+
+	a := llmagent.New(
+		"assistant",
+		llmagent.WithInstruction("Use noop_tool."),
+		llmagent.WithModel(&lateUsageModel{}),
+		llmagent.WithTools([]tool.Tool{noopTool}),
+		llmagent.WithModelCallbacks(modelCallbacks),
+	)
+	r := runner.NewRunner("test-app", a, runner.WithSessionService(inmemory.NewSessionService()))
+
+	evCh, err := r.Run(
+		ctx,
+		"u1",
+		"s-f2",
+		model.NewUserMessage("run"),
+		agent.WithContextUsageTracking(
+			agent.WithContextUsageEmitEvent(true),
+			agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+				callbackUsages = append(callbackUsages, u)
+			}),
+		),
+	)
+	require.NoError(t, err)
+
+	var extUsages []model.ContextWindowUsage
+	for ev := range evCh {
+		if u, ok, extErr := event.GetExtension[model.ContextWindowUsage](ev, event.ContextUsageExtensionKey); extErr == nil && ok {
+			extUsages = append(extUsages, u)
+		}
+	}
+
+	require.Len(t, callbackUsages, 2)
+	require.Equal(t, 123, callbackUsages[0].PromptTokens)
+	require.Equal(t, 123, callbackUsages[0].UsedTokens)
+	require.Equal(t, 200, callbackUsages[1].PromptTokens)
+	require.NotNil(t, invLatest)
+	require.Equal(t, 200, invLatest.PromptTokens)
+	require.Len(t, extUsages, 2)
+	require.Equal(t, 123, extUsages[0].PromptTokens)
+	require.Equal(t, 200, extUsages[1].PromptTokens)
+}
+
+type nonDoneNoUsageModel struct{}
+
+func (m *nonDoneNoUsageModel) GenerateContent(_ context.Context, _ *model.Request) (<-chan *model.Response, error) {
+	ch := make(chan *model.Response, 1)
+	// 非分片、无工具调用、无 Usage、Done=false，随后直接关闭流（覆盖 F3）。
+	ch <- &model.Response{
+		ID:     "resp-f3",
+		Object: model.ObjectTypeChatCompletion,
+		Done:   false,
+		Choices: []model.Choice{{
+			Index:   0,
+			Message: model.NewAssistantMessage("plain answer"),
+		}},
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (m *nonDoneNoUsageModel) Info() model.Info {
+	return model.Info{Name: "non-done-model", ContextWindow: 8192}
+}
+
+// F3 回归测试：非分片、无工具调用、无 Usage 且 Done=false 的响应在流结束时，不仅触发回调，发出事件前也已附加事件扩展。
+func TestContextUsageTracking_FallbackAttachesEventExtension(t *testing.T) {
+	ctx := context.Background()
+	var callbackUsages []*model.ContextWindowUsage
+	a := llmagent.New(
+		"assistant",
+		llmagent.WithInstruction("Answer directly."),
+		llmagent.WithModel(&nonDoneNoUsageModel{}),
+		llmagent.WithMaxLLMCalls(1),
+	)
+	r := runner.NewRunner("test-app", a, runner.WithSessionService(inmemory.NewSessionService()))
+
+	evCh, err := r.Run(
+		ctx,
+		"u1",
+		"s-f3",
+		model.NewUserMessage("hello"),
+		agent.WithContextUsageTracking(
+			agent.WithContextUsageEmitEvent(true),
+			agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) {
+				callbackUsages = append(callbackUsages, u)
+			}),
+		),
+	)
+	require.NoError(t, err)
+
+	var extUsages []model.ContextWindowUsage
+	for ev := range evCh {
+		if u, ok, extErr := event.GetExtension[model.ContextWindowUsage](ev, event.ContextUsageExtensionKey); extErr == nil && ok {
+			extUsages = append(extUsages, u)
+		}
+	}
+
+	require.Len(t, callbackUsages, 1)
+	require.Greater(t, callbackUsages[0].UsedTokens, 0)
+	require.Len(t, extUsages, 1)
+	require.Equal(t, callbackUsages[0].UsedTokens, extUsages[0].UsedTokens)
+}

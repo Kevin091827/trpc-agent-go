@@ -661,7 +661,10 @@ func (f *Flow) processStreamingResponses(
 		defer tracker.RecordMetrics()()
 	}
 
-	responseSeq(func(response *model.Response) bool {
+	emitOneResponse := func(
+		response *model.Response,
+		attachedUsage *model.ContextWindowUsage,
+	) bool {
 		currentInvocation = invocationFromContextOrDefault(
 			ctx,
 			currentInvocation,
@@ -688,22 +691,6 @@ func (f *Flow) processStreamingResponses(
 		eventInvocation := invocation
 		if eventInvocation == nil {
 			eventInvocation = currentInvocation
-		}
-		var finalizedContextUsage *model.ContextWindowUsage
-		if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
-			!collector.IsFinalized() &&
-			response != nil && !response.IsPartial &&
-			(response.Done || response.IsToolCallResponse() || (response.Usage != nil && response.Usage.PromptTokens > 0)) {
-			finalizedContextUsage = collector.FinalizeAfterModel(ctx, llmRequest, response)
-			if finalizedContextUsage != nil {
-				agent.RecordContextUsage(eventInvocation, finalizedContextUsage)
-				if currentInvocation != nil && currentInvocation != eventInvocation {
-					agent.RecordContextUsage(currentInvocation, finalizedContextUsage)
-				}
-				if cb := collector.Config().Callback; cb != nil {
-					cb(ctx, finalizedContextUsage.Clone())
-				}
-			}
 		}
 		// Handle after model callbacks.
 		updatedCtx, customResp, cbErr := f.handleAfterModelCallbacks(
@@ -754,13 +741,13 @@ func (f *Flow) processStreamingResponses(
 			response,
 			llmRequest,
 		)
-		if finalizedContextUsage != nil {
+		if attachedUsage != nil {
 			if collector := contextusage.FromInvocation(eventInvocation); collector != nil &&
 				collector.Config().EmitEvent {
 				if extErr := event.SetExtension(
 					llmResponseEvent,
 					event.ContextUsageExtensionKey,
-					finalizedContextUsage,
+					attachedUsage,
 				); extErr != nil {
 					log.WarnfContext(
 						ctx,
@@ -805,24 +792,88 @@ func (f *Flow) processStreamingResponses(
 			})
 		}
 		return true
-	})
-	// 兜底：若响应流结束仍未触发最终快照（如无 Done/ToolCall/Usage 的非标准模型响应），
-	// 确保本次 LLM 调用仍产出且仅产出一次最终快照。
-	if err == nil {
+	}
+
+	finalizeUsageOnce := func(resp *model.Response) *model.ContextWindowUsage {
 		eventInvocation := invocation
 		if eventInvocation == nil {
 			eventInvocation = currentInvocation
 		}
-		if collector := contextusage.FromInvocation(eventInvocation); collector != nil && !collector.IsFinalized() {
-			if fallbackUsage := collector.FinalizeAfterModel(ctx, llmRequest, nil); fallbackUsage != nil {
-				agent.RecordContextUsage(eventInvocation, fallbackUsage)
-				if currentInvocation != nil && currentInvocation != eventInvocation {
-					agent.RecordContextUsage(currentInvocation, fallbackUsage)
-				}
-				if cb := collector.Config().Callback; cb != nil {
-					cb(ctx, fallbackUsage.Clone())
+		collector := contextusage.FromInvocation(eventInvocation)
+		if collector == nil || collector.IsFinalized() {
+			return nil
+		}
+		finalized := collector.FinalizeAfterModel(ctx, llmRequest, resp)
+		if finalized == nil {
+			return nil
+		}
+		agent.RecordContextUsage(eventInvocation, finalized)
+		if currentInvocation != nil && currentInvocation != eventInvocation {
+			agent.RecordContextUsage(currentInvocation, finalized)
+		}
+		if cb := collector.Config().Callback; cb != nil {
+			cb(ctx, finalized.Clone())
+		}
+		return finalized
+	}
+
+	// 开启上下文用量统计时，对尚未携带真实 PromptTokens 的非分片响应暂存 1 帧，
+	// 以便后续尾帧携带真实 Usage 时优先采纳并统一附加到最终事件；未开启统计时保持零缓冲直通。
+	var pendingNonPartial *model.Response
+	var lateUsageResp *model.Response
+	hasActiveCollector := func() bool {
+		eventInvocation := invocation
+		if eventInvocation == nil {
+			eventInvocation = currentInvocation
+		}
+		c := contextusage.FromInvocation(eventInvocation)
+		return c != nil && !c.IsFinalized()
+	}
+
+	responseSeq(func(response *model.Response) bool {
+		if response == nil || !hasActiveCollector() {
+			return emitOneResponse(response, nil)
+		}
+		if response.IsPartial {
+			if response.Usage != nil && response.Usage.PromptTokens > 0 {
+				lateUsageResp = response
+			}
+			return emitOneResponse(response, nil)
+		}
+		// 当前非分片响应已携带真实 PromptTokens：立即完成校准并按序发出。
+		if response.Usage != nil && response.Usage.PromptTokens > 0 {
+			finalized := finalizeUsageOnce(response)
+			if pendingNonPartial != nil {
+				prev := pendingNonPartial
+				pendingNonPartial = nil
+				if !emitOneResponse(prev, nil) {
+					return false
 				}
 			}
+			return emitOneResponse(response, finalized)
+		}
+		// 当前非分片响应暂未携带真实 PromptTokens：暂存为候选最终帧，等待可能到来的真实 Usage 尾帧。
+		if pendingNonPartial != nil {
+			prev := pendingNonPartial
+			pendingNonPartial = response
+			return emitOneResponse(prev, nil)
+		}
+		pendingNonPartial = response
+		return true
+	})
+
+	// 流结束时统一处理尚未发布的候选非分片响应（在发出事件前附加最终快照），或兜底发布估算快照。
+	if err == nil {
+		usageSource := lateUsageResp
+		if pendingNonPartial != nil {
+			if usageSource == nil {
+				usageSource = pendingNonPartial
+			}
+			finalized := finalizeUsageOnce(usageSource)
+			_ = emitOneResponse(pendingNonPartial, finalized)
+			pendingNonPartial = nil
+		} else {
+			_ = finalizeUsageOnce(usageSource)
 		}
 	}
 	if err != nil {
