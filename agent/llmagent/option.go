@@ -556,7 +556,7 @@ type Options struct {
 	// tools (transfer_to_agent, await_user_reply, ...) continue to
 	// share the same extension tool set.
 	extensionContributedTools []tool.Tool
-	extensionToolMetadata     map[string]tool.ToolMetadata
+	extensionToolOrigins      []extension.ToolOrigin
 
 	// ContextUsage 配置当前 Agent 每次 LLM 调用的上下文窗口占用追踪（默认关闭）。
 	ContextUsage agent.ContextUsageConfig

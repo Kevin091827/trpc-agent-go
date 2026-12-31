@@ -160,10 +160,7 @@ func (m *failoverModel) runAttempts(
 			}
 			if !hasFailoverResponseError(cloned) {
 				seenFirstNonErrorChunk = true
-				if currentAttempt.request != nil {
-					request.Messages = currentAttempt.request.Messages
-				}
-				model.ReportActualModel(ctx, currentAttempt.candidate)
+				model.ReportActualCall(ctx, currentAttempt.candidate, currentAttempt.request)
 				return yield(cloned)
 			}
 			failures := appendFailure(

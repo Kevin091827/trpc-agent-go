@@ -1958,7 +1958,7 @@ func (f *Flow) callLLM(
 				cfg.Callback(ctx, beforeUsage.Clone())
 			}
 		}
-		ctx = model.WithActualModelReporter(ctx, collector.SetActualModel)
+		ctx = model.WithActualCallReporter(ctx, collector.SetActualCall)
 	}
 	seq, err := f.generateContentSeq(ctx, invocation, llmRequest, callModel)
 	if err != nil {

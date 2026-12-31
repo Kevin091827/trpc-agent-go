@@ -1048,3 +1048,252 @@ func TestContextUsageTracking_NoToolWrappingAndConfigMerge(t *testing.T) {
 	require.Equal(t, model.CalibrationModeProportional, callbackUsages[0].CalibrationMode, "Run-level tracking must preserve Agent-level CalibrationModeProportional")
 	require.Greater(t, callbackUsages[0].Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens, 0, "untagged extension FunctionTool must classify under skills_mcp_plugin")
 }
+
+// P1-1 竞态回归测试：failover.GenerateContent 返回后调用方并发读取原始 req.Messages 无数据竞争且不被改写。
+func TestContextUsageTracking_FailoverAsyncRequestReadNoRace(t *testing.T) {
+	ctx := context.Background()
+	primary := &exactEchoPromptTokensModel{name: "primary", contextWindow: 16384, fail: true}
+	backup := &exactEchoPromptTokensModel{name: "backup", contextWindow: 4096, headOutMax: 50}
+	fo, err := failover.New(failover.WithCandidates(primary, backup))
+	require.NoError(t, err)
+
+	req := &model.Request{
+		Messages: []model.Message{
+			model.NewSystemMessage("S"),
+			model.NewUserMessage(strings.Repeat("u", 200)),
+			model.NewAssistantMessage(strings.Repeat("a", 200)),
+			model.NewUserMessage("latest"),
+		},
+	}
+	ch, err := fo.GenerateContent(ctx, req)
+	require.NoError(t, err)
+	// 调用方在 GenerateContent 返回后立即并发读取 req.Messages，不应触发数据竞争也不应被裁剪覆盖。
+	require.Len(t, req.Messages, 4)
+	for range ch {
+	}
+	require.Len(t, req.Messages, 4)
+}
+
+// P1-2 六大边界场景回归测试 + P2（未知备用窗口、嵌套 Failover、同名工具冲突）。
+func TestContextUsageTracking_SixEdgeCasesAndP2(t *testing.T) {
+	ctx := context.Background()
+
+	// 支持计数 ContentParts 文本的精确计数器（1 rune = 1 token）。
+	partsCounter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+
+	// 场景 1：BeforeModel 删除 400 字注入 User 消息 -> Final=2, EstimatedTotal=2。
+	t.Run("delete_user_message", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		cb := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			// 删除注入的 400 字 User 消息（index 1）。
+			args.Request.Messages = append(args.Request.Messages[:1], args.Request.Messages[2:]...)
+			return nil, nil
+		})
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}), llmagent.WithModelCallbacks(cb))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		evCh, err := r.Run(ctx, "u1", "s-del", model.NewUserMessage("U"),
+			agent.WithInjectedContextMessages([]model.Message{model.NewUserMessage(strings.Repeat("x", 400))}),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, 2, got.EstimatedTotal)
+	})
+
+	// 场景 2：将 400 字注入 User 消息替换为 1 字 -> Final=3, EstimatedTotal=3。
+	t.Run("replace_user_message", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		cb := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			args.Request.Messages[1].Content = "Z"
+			return nil, nil
+		})
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}), llmagent.WithModelCallbacks(cb))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		evCh, err := r.Run(ctx, "u1", "s-rep", model.NewUserMessage("U"),
+			agent.WithInjectedContextMessages([]model.Message{model.NewUserMessage(strings.Repeat("x", 400))}),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, 3, got.EstimatedTotal)
+	})
+
+	// 场景 3：插件修改 401 字 Instruction 的最后 1 字 -> Final=402, EstimatedTotal=402（400 原指令 + 1 插件 + 1 用户）。
+	t.Run("partial_edit_instruction_last_char", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		pEdit := &funcBeforeModelPlugin{
+			name: "p_edit_last",
+			fn: func(req *model.Request) {
+				req.Messages[0].Content = strings.Repeat("a", 400) + "b"
+			},
+		}
+		a := llmagent.New("a", llmagent.WithInstruction(strings.Repeat("a", 401)), llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pEdit))
+		evCh, err := r.Run(ctx, "u1", "s-edit", model.NewUserMessage("U"),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, 402, got.EstimatedTotal)
+		require.Equal(t, 400, got.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+		require.Equal(t, 1, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	})
+
+	// 场景 4：插件给已有 User 追加 400 字文本 ContentPart -> Final=402, EstimatedTotal=402。
+	t.Run("append_text_content_part", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		partText := strings.Repeat("p", 400)
+		pPart := &funcBeforeModelPlugin{
+			name: "p_part",
+			fn: func(req *model.Request) {
+				idx := len(req.Messages) - 1
+				req.Messages[idx].ContentParts = append(req.Messages[idx].ContentParts, model.ContentPart{
+					Type: model.ContentTypeText,
+					Text: &partText,
+				})
+			},
+		}
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(pPart))
+		evCh, err := r.Run(ctx, "u1", "s-part", model.NewUserMessage("U"),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, 402, got.EstimatedTotal)
+		require.Equal(t, 400, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	})
+
+	// 场景 5：HeadOut 裁剪后保留 80 字注入 System 消息（injected_context）-> Final=82, EstimatedTotal=82。
+	t.Run("tailoring_preserves_injected_system", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192, headOutMax: 100}))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		evCh, err := r.Run(ctx, "u1", "s-injsys", model.NewUserMessage("U"),
+			agent.WithInjectedContextMessages([]model.Message{model.NewSystemMessage(strings.Repeat("k", 80))}),
+			agent.WithMessages([]model.Message{
+				model.NewUserMessage(strings.Repeat("o", 200)),
+				model.NewAssistantMessage(strings.Repeat("a", 200)),
+				model.NewUserMessage("U"),
+			}),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.True(t, got.Tailored)
+		require.Equal(t, 82, got.EstimatedTotal)
+		require.Equal(t, 81, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+	})
+
+	// 场景 6：两个插件分别给同一条 User 追加 80 和 40 字后经 HeadOut 裁剪 -> plugin=120, history=1, system=1, total=122。
+	t.Run("two_plugins_same_user_tailored", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		p1 := &funcBeforeModelPlugin{
+			name: "p1",
+			fn: func(req *model.Request) {
+				req.Messages[len(req.Messages)-1].Content += strings.Repeat("x", 80)
+			},
+		}
+		p2 := &funcBeforeModelPlugin{
+			name: "p2",
+			fn: func(req *model.Request) {
+				req.Messages[len(req.Messages)-1].Content += strings.Repeat("y", 40)
+			},
+		}
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192, headOutMax: 150}))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()), runner.WithPlugins(p1, p2))
+		evCh, err := r.Run(ctx, "u1", "s-2p", model.NewUserMessage("U"),
+			agent.WithMessages([]model.Message{
+				model.NewUserMessage(strings.Repeat("o", 200)),
+				model.NewAssistantMessage(strings.Repeat("a", 200)),
+				model.NewUserMessage("U"),
+			}),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.True(t, got.Tailored)
+		require.Equal(t, 122, got.EstimatedTotal)
+		require.Equal(t, 120, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+		require.Equal(t, 1, got.Categories[model.ContextCategoryConversation].EstimatedTokens)
+		require.Equal(t, 1, got.Categories[model.ContextCategorySystemPrompt].EstimatedTokens)
+	})
+
+	// P2-a：备用模型窗口未知时清空旧分母（不继承失败主模型 16384）。
+	t.Run("failover_unknown_backup_window_clears_primary_window", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		primary := &exactEchoPromptTokensModel{name: "primary", contextWindow: 16384, fail: true}
+		backup := &exactEchoPromptTokensModel{name: "private-unknown-model", contextWindow: 0}
+		fo, err := failover.New(failover.WithCandidates(primary, backup))
+		require.NoError(t, err)
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(fo))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		evCh, err := r.Run(ctx, "u1", "s-unk", model.NewUserMessage("U"),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, "private-unknown-model", got.ModelName)
+		require.Equal(t, 0, got.ContextWindow)
+	})
+
+	// P2-b：嵌套 Failover 保留最内层实际成功候选模型（4096）。
+	t.Run("nested_failover_keeps_innermost_candidate", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		p1 := &exactEchoPromptTokensModel{name: "p1", contextWindow: 16384, fail: true}
+		b4096 := &exactEchoPromptTokensModel{name: "leaf-4096", contextWindow: 4096}
+		innerFO, err := failover.New(failover.WithCandidates(p1, b4096))
+		require.NoError(t, err)
+		outerFO, err := failover.New(failover.WithCandidates(innerFO))
+		require.NoError(t, err)
+
+		a := llmagent.New("a", llmagent.WithInstruction("S"), llmagent.WithModel(outerFO))
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		evCh, err := r.Run(ctx, "u1", "s-nested", model.NewUserMessage("U"),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Equal(t, "leaf-4096", got.ModelName)
+		require.Equal(t, 4096, got.ContextWindow)
+	})
+
+	// P2-c：用户工具与扩展工具同名时，用户工具胜出并归类为 tool_definitions（而非 skills_mcp_plugin）。
+	t.Run("same_name_user_tool_wins_over_extension_tool", func(t *testing.T) {
+		var got *model.ContextWindowUsage
+		userLookup := function.NewFunctionTool(
+			func(_ context.Context, _ struct{}) (string, error) { return "user", nil },
+			function.WithName("lookup"),
+			function.WithDescription("user lookup tool"),
+		)
+		extLookup := function.NewFunctionTool(
+			func(_ context.Context, _ struct{}) (string, error) { return "ext", nil },
+			function.WithName("lookup"),
+			function.WithDescription("ext lookup tool"),
+		)
+		a := llmagent.New(
+			"a",
+			llmagent.WithInstruction("S"),
+			llmagent.WithModel(&exactEchoPromptTokensModel{name: "m", contextWindow: 8192}),
+			llmagent.WithTools([]tool.Tool{userLookup}),
+			llmagent.WithExtensions(&demoExtension{name: "ext-dup", tools: []tool.Tool{extLookup}}),
+		)
+		r := runner.NewRunner("app", a, runner.WithSessionService(inmemory.NewSessionService()))
+		evCh, err := r.Run(ctx, "u1", "s-dup", model.NewUserMessage("U"),
+			agent.WithContextUsageTracking(agent.WithContextUsageTokenCounter(partsCounter), agent.WithContextUsageCallback(func(_ context.Context, u *model.ContextWindowUsage) { got = u })),
+		)
+		require.NoError(t, err)
+		for range evCh {
+		}
+		require.Greater(t, got.Categories[model.ContextCategoryToolDefinitions].EstimatedTokens, 0)
+		require.Equal(t, 0, got.Categories[model.ContextCategorySkillsMCPPlugin].EstimatedTokens)
+	})
+}

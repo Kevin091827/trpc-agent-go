@@ -66,7 +66,7 @@ func applyExtensionContributions(options *Options, contrib *extension.Contributi
 		)
 	}
 	options.extensionContributedTools = contrib.Tools()
-	options.extensionToolMetadata = contrib.ToolMetadata()
+	options.extensionToolOrigins = contrib.ToolOrigins()
 }
 
 // appendExtensionTools surfaces tools that agent-scoped extensions

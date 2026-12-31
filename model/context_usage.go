@@ -244,22 +244,23 @@ func applyProportionalCalibration(segments []ContextSegment, targetTotal, estima
 	}
 }
 
-type actualModelReporterKey struct{}
+type actualCallReporterKey struct{}
 
-// WithActualModelReporter 在 ctx 中挂载回调，供 failover 等包装模型在候选模型实际成功响应时上报该候选模型。
-func WithActualModelReporter(ctx context.Context, report func(Model)) context.Context {
+// WithActualCallReporter 在 ctx 中挂载回调，供 failover 等包装模型在候选模型实际成功响应时
+// 上报该候选模型及其实际发送的请求快照（避免并发改写调用方原始 Request）。
+func WithActualCallReporter(ctx context.Context, report func(Model, *Request)) context.Context {
 	if ctx == nil || report == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, actualModelReporterKey{}, report)
+	return context.WithValue(ctx, actualCallReporterKey{}, report)
 }
 
-// ReportActualModel 由包装模型在选定实际响应的候选模型后调用。
-func ReportActualModel(ctx context.Context, m Model) {
+// ReportActualCall 由包装模型在选定实际响应的候选模型后调用。
+func ReportActualCall(ctx context.Context, m Model, req *Request) {
 	if ctx == nil || m == nil {
 		return
 	}
-	if report, ok := ctx.Value(actualModelReporterKey{}).(func(Model)); ok && report != nil {
-		report(m)
+	if report, ok := ctx.Value(actualCallReporterKey{}).(func(Model, *Request)); ok && report != nil {
+		report(m, req)
 	}
 }

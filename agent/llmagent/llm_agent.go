@@ -260,12 +260,23 @@ func New(name string, opts ...Option) *LLMAgent {
 	return a
 }
 
-// ToolMetadataOverrides 返回 Agent 扩展注册工具的来源元数据映射（不修改原始工具对象）。
-func (a *LLMAgent) ToolMetadataOverrides() map[string]tool.ToolMetadata {
-	if a == nil {
-		return nil
+// ResolveExtensionToolMetadata 按工具实例精确查找扩展注册的来源元数据（避免同名用户工具误归类）。
+func (a *LLMAgent) ResolveExtensionToolMetadata(target tool.Tool) (tool.ToolMetadata, bool) {
+	if a == nil || target == nil || len(a.option.extensionToolOrigins) == 0 {
+		return tool.ToolMetadata{}, false
 	}
-	return a.option.extensionToolMetadata
+	targetVal := reflect.ValueOf(target)
+	targetComparable := targetVal.IsValid() && targetVal.Type().Comparable()
+	for _, origin := range a.option.extensionToolOrigins {
+		if origin.Tool == nil {
+			continue
+		}
+		originVal := reflect.ValueOf(origin.Tool)
+		if targetComparable && originVal.IsValid() && originVal.Type().Comparable() && origin.Tool == target {
+			return origin.Metadata, true
+		}
+	}
+	return tool.ToolMetadata{}, false
 }
 
 // buildRequestProcessors constructs the request processors in the required order.

@@ -43,7 +43,13 @@ type Registry struct {
 	modelCallbacks *model.Callbacks
 	toolCallbacks  *tool.Callbacks
 	tools          []tool.Tool
-	toolMetadata   map[string]tool.ToolMetadata
+	toolOrigins    []ToolOrigin
+}
+
+// ToolOrigin 记录扩展注册的工具实例及其来源元数据（不包装原始工具实例）。
+type ToolOrigin struct {
+	Tool     tool.Tool
+	Metadata tool.ToolMetadata
 }
 
 // newRegistry is the package-internal Registry constructor used by
@@ -92,19 +98,14 @@ func (r *Registry) Tools(tools ...tool.Tool) {
 		if t == nil {
 			continue
 		}
-		// 保持原始工具实例不包装，避免影响 StateDelta/InnerTextMode/指针过滤等既有行为；
-		// 将扩展来源元数据单独记录在 toolMetadata 映射表中供上下文统计查询。
-		if decl := t.Declaration(); decl != nil && decl.Name != "" {
-			if r.toolMetadata == nil {
-				r.toolMetadata = make(map[string]tool.ToolMetadata)
-			}
-			if _, exists := r.toolMetadata[decl.Name]; !exists {
-				r.toolMetadata[decl.Name] = tool.ToolMetadata{
-					Source: tool.SourcePlugin,
-					Group:  r.name,
-				}
-			}
-		}
+		// 保持原始工具实例不包装，按实例记录扩展来源元数据，避免同名用户工具冲突。
+		r.toolOrigins = append(r.toolOrigins, ToolOrigin{
+			Tool: t,
+			Metadata: tool.ToolMetadata{
+				Source: tool.SourcePlugin,
+				Group:  r.name,
+			},
+		})
 		r.tools = append(r.tools, t)
 	}
 }
