@@ -21,6 +21,13 @@ type key[T any] struct{ owner *T }
 type Sources[R any] struct {
 	Global       []string
 	Conversation string
+	// Skills holds the overview and loaded content merged into the first system message.
+	Skills []string
+	// SkillResults maps a tool result or fallback message to just its injected text.
+	SkillResults map[int]string
+	// PrePluginIndexes maps Expected back to the request with global rules
+	// applied. A negative index marks a plugin insertion. Nil means identity.
+	PrePluginIndexes []int
 	// Separate is true when a plugin created a new leading system message.
 	Separate bool
 	// Expected holds the pre-callback messages plus known plugin writes.

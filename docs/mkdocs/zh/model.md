@@ -1880,10 +1880,18 @@ observe := agent.WithContextWindowUsage(func(_ context.Context, u model.ContextW
 
 `global_instruction` 包含本次生效的全局指令和内置全局指令插件注入的内容。
 摘要、预加载记忆和会话召回即使写入系统消息，也计入 `conversation`。
-其他系统提示计入 `system`。回调改写后无法匹配的消息整条计入 `other`。
+其他系统提示计入 `system`。
+
+- `skills` 包含技能概览、使用说明、已加载的正文和选中的文档。即使正文写入工具
+  结果，也只把注入的部分计入 `skills`，保留的原始输出仍计入 `conversation`。
+- `plugin` 统计 Runner 插件在 `BeforeModel` 中新增的整条消息。原消息须保持
+  内容和顺序不变，且插入位置可唯一确定。内置全局指令仍计入 `global_instruction`。
+- 回调改写后无法匹配的消息整条计入 `other`。例如，插件新增一条提示后，
+  Agent 回调又改写了这条提示，最终只在 `other` 中计一次。
 
 有估算结果时，消息分项之和等于 `Estimate.MessageTokens`。工具声明由
-`ToolDeclarationBreakdown()` 单独统计。模型上报的输入总量会更新 `UsedTokens`，
+`ToolDeclarationBreakdown()` 按工具类型单独统计，包括插件提供的工具和 Skill 工具。
+模型上报的输入总量会更新 `UsedTokens`，
 各分项仍是本地估算值。向前端发送数据时，请将分项单独序列化。
 
 #### 7. Token 裁剪（Token Tailoring）

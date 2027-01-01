@@ -12,6 +12,7 @@ package llmflow
 import (
 	"bytes"
 	"context"
+	"reflect"
 	"slices"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
@@ -140,11 +141,59 @@ func reportedInputTokens(usage *model.Usage) int {
 	return usage.PromptTokens + read + details.CacheCreationTokens
 }
 
+// recordPluginMessages accepts only insertions that leave the original messages
+// intact and in order. A second possible alignment (duplicate messages) or a
+// rewrite falls back to the usual BeforeModel matching and other category.
+func recordPluginMessages(s *messageusage.Sources[model.Request], after []model.Message) {
+	before := s.Expected.Messages
+	if len(after) <= len(before) {
+		return
+	}
+	indexes := make([]int, len(after))
+	next := 0
+	for i := range after {
+		indexes[i] = -1
+		if next < len(before) && reflect.DeepEqual(&after[i], &before[next]) {
+			indexes[i] = next
+			next++
+		}
+	}
+	if next != len(before) {
+		return
+	}
+	// A match skipped by the forward pass could replace the preceding
+	// original in a right-to-left match. Its origin would be ambiguous.
+	for i := len(after) - 1; i >= 0 && next > 0; i-- {
+		if indexes[i] >= 0 {
+			next--
+		} else if reflect.DeepEqual(&after[i], &before[next-1]) {
+			return
+		}
+	}
+	s.PrePluginIndexes = indexes
+	// Reuse the frozen history. Only plugin additions need a new snapshot
+	// before agent callbacks can modify them in place.
+	expected := slices.Clone(after)
+	for i, original := range indexes {
+		if original >= 0 {
+			expected[i] = before[original]
+		} else {
+			freezeUsageMessages(expected[i : i+1])
+		}
+	}
+	s.Expected.Messages = expected
+}
+
 // snapshotUsageMessages isolates mutable text and tool arguments for the
 // BeforeModel comparison. Avoid duplicating media buffers or serializing
 // arbitrary provider extensions for diagnostics.
 func snapshotUsageMessages(messages []model.Message) *model.Request {
 	before := slices.Clone(messages)
+	freezeUsageMessages(before)
+	return &model.Request{Messages: before}
+}
+
+func freezeUsageMessages(before []model.Message) {
 	for i := range before {
 		m := &before[i]
 		if m.ProviderData != nil {
@@ -164,5 +213,4 @@ func snapshotUsageMessages(messages []model.Message) *model.Request {
 			m.ToolCalls[j].Function.Arguments = bytes.Clone(call.Function.Arguments)
 		}
 	}
-	return &model.Request{Messages: before}
 }
