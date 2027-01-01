@@ -24,6 +24,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonutils"
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/skillprofile"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -482,6 +483,9 @@ func (p *SkillsRequestProcessor) ProcessRequest(
 	finishProcessorLatencySpan(loadSpan, loadStarted, nil)
 	if s := lb.String(); s != "" {
 		p.mergeIntoSystem(req, s)
+		if sources := messageusage.For[model.Request](ctx, inv); sources != nil {
+			sources.Skills = append(sources.Skills, s)
+		}
 	}
 
 	p.maybeOffloadLoadedSkills(ctx, inv, loaded, ch)
@@ -937,7 +941,11 @@ func (p *SkillsRequestProcessor) injectOverview(
 	protocol := p.protocolGuidanceText(flags)
 	availableSkills := p.availableSkillsText(summaryCtx, inv, repo, sums, rendered, truncated, flags, topRecommendation)
 	overview, prepend := p.defaultOverviewText(flags, availableSkills, protocol)
-	p.mergeOverview(req, overview, prepend)
+	if p.mergeOverview(req, overview, prepend) {
+		if sources := messageusage.For[model.Request](ctx, inv); sources != nil {
+			sources.Skills = append(sources.Skills, overview)
+		}
+	}
 }
 
 func (p *SkillsRequestProcessor) availableSkillsText(
@@ -1063,9 +1071,9 @@ func (p *SkillsRequestProcessor) mergeOverview(
 	req *model.Request,
 	overview string,
 	prepend bool,
-) {
+) bool {
 	if req == nil || overview == "" {
-		return
+		return false
 	}
 	idx := findSystemMessageIndex(req.Messages)
 	if idx >= 0 {
@@ -1082,11 +1090,13 @@ func (p *SkillsRequestProcessor) mergeOverview(
 			} else {
 				sys.Content = overview
 			}
+			return true
 		}
-		return
+		return false
 	}
 	msg := model.NewSystemMessage(overview)
 	req.Messages = append([]model.Message{msg}, req.Messages...)
+	return true
 }
 
 // applyOverviewCap splits the available summaries into a "rendered"

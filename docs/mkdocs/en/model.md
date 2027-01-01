@@ -1932,11 +1932,21 @@ observe := agent.WithContextWindowUsage(func(_ context.Context, u model.ContextW
 `global_instruction` includes the active global instruction and the built-in
 global instruction plugin. Summaries, preloaded memory and session recall
 count as `conversation` even inside a system message. Other system guidance
-counts as `system`. A callback edit that prevents matching moves the whole
-affected message to `other`.
+counts as `system`.
+
+- `skills` includes the overview, guidance, loaded skill bodies and selected
+  documents. In tool results, only the injected text counts as `skills`.
+  Retained tool output stays in `conversation`.
+- `plugin` covers whole messages inserted by Runner plugins in `BeforeModel`
+  when the original messages remain intact, in order and uniquely identifiable.
+  The built-in global instruction still counts as `global_instruction`.
+- Unmatched edits put the whole affected message in `other`. For example, if
+  an agent callback rewrites a plugin's new message, the final text counts
+  once in `other`.
 
 The estimates sum to `Estimate.MessageTokens` when available. Tool schemas
-are counted separately by `ToolDeclarationBreakdown()`. A reported input
+are counted separately by kind in `ToolDeclarationBreakdown()`, including
+skill tools and tools supplied by plugins. A reported input
 total updates `UsedTokens` while the rows remain estimates. Serialize the
 rows separately when sending them to a client.
 

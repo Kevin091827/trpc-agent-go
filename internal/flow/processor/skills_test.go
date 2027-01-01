@@ -23,6 +23,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/skillprofile"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -62,6 +63,112 @@ func (m *mockRepo) Roots() []string {
 
 func (m *mockRepo) SummaryCacheHit(context.Context) (bool, bool) {
 	return m.cacheHit, m.cacheKnown
+}
+
+func TestMessageBreakdownSkills(t *testing.T) {
+	repo := &mockRepo{
+		sums: []skill.Summary{{Name: "calc", Description: "math"}},
+		full: map[string]*skill.Skill{
+			"calc": {Body: "calculator", Docs: []skill.Doc{{Path: "help.md", Content: "examples"}}},
+			"map":  {Body: "directions"},
+		},
+	}
+	setup := func() (context.Context, *agent.Invocation) {
+		inv := &agent.Invocation{AgentName: "tester", Session: &session.Session{
+			State: session.StateMap{
+				skill.LoadedKey("tester", "calc"): []byte("1"),
+				skill.DocsKey("tester", "calc"):   []byte("*"),
+			},
+		}}
+		return messageusage.WithSources(context.Background(), inv, &messageusage.Sources[model.Request]{}), inv
+	}
+	counter := model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1))
+	check := func(t *testing.T, ctx context.Context, inv *agent.Invocation, req *model.Request, system, skills int) {
+		t.Helper()
+		ctx = messageusage.WithSources(ctx, req, messageusage.For[model.Request](ctx, inv))
+		estimate, err := model.EstimateRequestTokens(ctx, counter, req)
+		require.NoError(t, err)
+		usage := model.ContextWindowUsage{Estimate: &estimate}
+		var want []model.MessageUsage
+		if system > 0 {
+			want = append(want, model.MessageUsage{Category: model.MessageCategorySystem, Tokens: system})
+		}
+		if skills > 0 {
+			want = append(want, model.MessageUsage{Category: model.MessageCategorySkills, Tokens: skills})
+		}
+		if rest := estimate.MessageTokens - system - skills; rest > 0 {
+			want = append(want, model.MessageUsage{Category: model.MessageCategoryConversation, Tokens: rest})
+		}
+		require.ElementsMatch(t, want, usage.MessageBreakdown())
+	}
+
+	t.Run("overview and selected docs", func(t *testing.T) {
+		ctx, inv := setup()
+		req := model.NewRequest([]model.Message{model.NewSystemMessage("base")})
+		p := NewSkillsRequestProcessor(repo, WithSkillLoadMode(SkillLoadModeSession), WithSkillsProtocolGuidance("guide"))
+		p.ProcessRequest(ctx, inv, req, nil)
+		text := req.Messages[0].Content
+		require.Contains(t, text, skillsOverviewHeader)
+		require.Contains(t, text, "calculator")
+		require.Contains(t, text, "examples")
+		const base = "\n\nbase\n\n"
+		check(t, ctx, inv, req, len(base), len(text)-len(base))
+	})
+
+	t.Run("existing overview marker", func(t *testing.T) {
+		ctx, inv := setup()
+		const base = "My " + skillsOverviewHeader
+		req := model.NewRequest([]model.Message{model.NewSystemMessage(base)})
+		p := NewSkillsRequestProcessor(repo, WithSkillsLoadedContentInToolResults(true))
+		p.ProcessRequest(ctx, inv, req, nil)
+		require.Equal(t, base, req.Messages[0].Content)
+		check(t, ctx, inv, req, len(base), 0)
+	})
+
+	results := NewSkillsToolResultRequestProcessor(repo, WithSkillsToolResultLoadMode(SkillLoadModeSession))
+	for _, tt := range []struct{ output, prefix string }{
+		{"loaded: calc", ""},
+		{"  selected docs  ", "selected docs\n\n"},
+	} {
+		t.Run(tt.output, func(t *testing.T) {
+			ctx, inv := setup()
+			call := model.ToolCall{ID: "id", Function: model.FunctionDefinitionParam{
+				Name: skillToolLoad, Arguments: []byte(`{"skill":"calc"}`),
+			}}
+			req := model.NewRequest([]model.Message{
+				{Role: model.RoleAssistant, ToolCalls: []model.ToolCall{call}},
+				model.NewToolMessage("id", skillToolLoad, tt.output),
+			})
+			results.ProcessRequest(ctx, inv, req, nil)
+			text := req.Messages[1].Content
+			require.True(t, strings.HasPrefix(text, tt.prefix+"[Loaded] calc"))
+			require.Contains(t, text, "examples")
+			check(t, ctx, inv, req, 0, len(text)-len(tt.prefix))
+		})
+	}
+
+	t.Run("fallback shifts a tool result before time and summary rebuild", func(t *testing.T) {
+		ctx, inv := setup()
+		inv.Session.SetState(skill.LoadedKey("tester", "map"), []byte("1"))
+		req := model.NewRequest([]model.Message{
+			model.NewSystemMessage("base"), model.NewUserMessage("hi"),
+			model.NewToolMessage("id", skillToolLoad, "loaded: calc"),
+		})
+		results.ProcessRequest(ctx, inv, req, nil)
+		require.Len(t, req.Messages, 4)
+		fallback := req.Messages[1].Content
+		require.Contains(t, fallback, "directions")
+		result := req.Messages[3].Content
+		require.Contains(t, result, "calculator")
+		NewTimeRequestProcessor().addTimeToSystemMessage(req, "today")
+		check(t, ctx, inv, req, len("base\n\ntoday"), len(fallback)+len(result))
+
+		inv.SetState(contentHasSessionSummaryStateKey, true)
+		req = model.NewRequest([]model.Message{model.NewSystemMessage("base"), model.NewUserMessage("hi")})
+		results.RebuildRequestForContextCompaction(ctx, inv, req)
+		require.Len(t, req.Messages, 2)
+		check(t, ctx, inv, req, len("base"), 0)
+	})
 }
 
 func TestSkillsRequestProcessor_ProcessRequest_OverviewAndDocs(
@@ -3228,7 +3335,7 @@ func TestSkillsToolResultRequestProcessor_BuildToolResultContent_Base(
 	}
 
 	p := NewSkillsToolResultRequestProcessor(repo)
-	out, ok := p.buildToolResultContent(
+	out, _, ok := p.buildToolResultContent(
 		context.Background(),
 		nil,
 		repo,

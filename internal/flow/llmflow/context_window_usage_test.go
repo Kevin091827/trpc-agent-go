@@ -25,6 +25,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
 	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
+	"trpc.group/trpc-go/trpc-agent-go/skill"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
@@ -370,6 +371,104 @@ func TestContextWindowUsageCallbackEdits(t *testing.T) {
 		{Category: model.MessageCategoryConversation, Tokens: 4},
 		{Category: model.MessageCategoryOther, Tokens: 8},
 	}, got.MessageBreakdown())
+}
+
+func TestContextWindowUsagePluginAndSkillMessages(t *testing.T) {
+	var got model.ContextWindowUsage
+	opts := agent.NewRunOptions(agent.WithModelContextWindow(1000),
+		agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) { got = u },
+			agent.WithContextUsageTokenCounter(model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1)))))
+	mgr := plugin.MustNewManager(plugin.NewGlobalInstruction("rule"), &hookPlugin{name: "inject", reg: func(r *plugin.Registry) {
+		r.BeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+			msgs := append([]model.Message{model.NewSystemMessage("start")}, args.Request.Messages...)
+			text := "plugin text"
+			args.Request.Messages = append(msgs, model.NewUserMessage("end"), model.Message{
+				Role: model.RoleUser, ContentParts: []model.ContentPart{{Type: model.ContentTypeText, Text: &text}},
+			})
+			return &model.BeforeModelResult{Context: context.Background()}, nil
+		})
+	}})
+	cb := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, req *model.Request) (*model.Response, error) {
+		*req.Messages[len(req.Messages)-1].ContentParts[0].Text = "edit"
+		req.Messages = append(req.Messages, model.NewUserMessage("extra"))
+		return nil, nil
+	})
+	inv := runInvocationWithUserMessage(&namedFlowModel{name: "usage"}, agent.WithInvocationPlugins(mgr),
+		agent.WithInvocationRunOptions(opts), agent.WithInvocationSession(&session.Session{}))
+	inv.Session.SetState(skill.LoadedKey(inv.AgentName, "calc"), []byte("1"))
+	repo := &testSkillRepo{skills: map[string]*skill.Skill{"calc": {Body: "math"}}}
+	// Sanitizing the orphan call shifts the index of the materialized result.
+	f := New([]flow.RequestProcessor{&seedMessagesRequestProcessor{messages: []model.Message{
+		{Role: model.RoleAssistant, Content: "keep", ToolCalls: []model.ToolCall{
+			{ID: "missing", Function: model.FunctionDefinitionParam{Name: "unused"}},
+		}},
+		model.NewUserMessage("ask"),
+		model.NewToolMessage("id", "skill_load", "loaded: calc"),
+	}}, processor.NewSkillsToolResultRequestProcessor(repo)}, nil, Options{ModelCallbacks: cb})
+	_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 8))
+	require.NoError(t, err)
+	require.NotNil(t, got.Estimate)
+	row := func(category model.MessageCategory, tokens int) model.MessageUsage {
+		return model.MessageUsage{Category: category, Tokens: tokens, WindowRatio: float64(tokens) / 1000}
+	}
+	skills := len("[Loaded] calc\n\nmath\nDocs loaded: none\n")
+	require.Equal(t, []model.MessageUsage{
+		row(model.MessageCategoryGlobalInstruction, 4),
+		row(model.MessageCategorySkills, skills),
+		row(model.MessageCategoryPlugin, 8),
+		row(model.MessageCategoryConversation, got.Estimate.MessageTokens-4-skills-8-9),
+		row(model.MessageCategoryOther, 9),
+	}, got.MessageBreakdown())
+}
+
+func TestContextWindowUsagePluginFallbacks(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		inject func(*model.Request)
+		other  int
+	}{
+		{"no edit", func(*model.Request) {}, 0},
+		{"duplicate", func(req *model.Request) {
+			req.Messages = append(req.Messages, model.NewUserMessage("ask"))
+		}, 3},
+		{"rewrite and insert", func(req *model.Request) {
+			req.Messages[1].Content = "new"
+			req.Messages = append(req.Messages, model.NewUserMessage("extra"))
+		}, 8},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mgr := plugin.MustNewManager(plugin.NewGlobalInstruction("rule"), &hookPlugin{name: "custom", reg: func(r *plugin.Registry) {
+				r.BeforeModel(func(_ context.Context, args *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					tt.inject(args.Request)
+					return nil, nil
+				})
+			}})
+			var got model.ContextWindowUsage
+			opts := agent.NewRunOptions(agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) { got = u },
+				agent.WithContextUsageTokenCounter(model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1)))))
+			inv := runInvocationWithUserMessage(&namedFlowModel{name: "fallback"}, agent.WithInvocationPlugins(mgr),
+				agent.WithInvocationRunOptions(opts), agent.WithInvocationSession(&session.Session{}))
+			inv.Session.SetState(skill.LoadedKey(inv.AgentName, "calc"), []byte("1"))
+			repo := &testSkillRepo{skills: map[string]*skill.Skill{"calc": {Body: "math"}}}
+			// Without an overview the plugin prepends its rule to the skill fallback.
+			f := New([]flow.RequestProcessor{
+				&seedMessagesRequestProcessor{messages: []model.Message{model.NewUserMessage("ask")}},
+				processor.NewSkillsToolResultRequestProcessor(repo),
+			}, nil, Options{})
+			_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 8))
+			require.NoError(t, err)
+			require.NotNil(t, got.Estimate)
+			tokens := make(map[model.MessageCategory]int)
+			for _, row := range got.MessageBreakdown() {
+				tokens[row.Category] = row.Tokens
+			}
+			require.Equal(t, 4, tokens[model.MessageCategoryGlobalInstruction])
+			require.Equal(t, 2, tokens[model.MessageCategorySystem])
+			require.Positive(t, tokens[model.MessageCategorySkills])
+			require.Zero(t, tokens[model.MessageCategoryPlugin])
+			require.Equal(t, tt.other, tokens[model.MessageCategoryOther])
+		})
+	}
 }
 
 func TestContextWindowUsageNestedRun(t *testing.T) {

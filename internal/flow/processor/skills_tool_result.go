@@ -18,6 +18,7 @@ import (
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/skill"
@@ -203,6 +204,11 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 	req *model.Request,
 	repo skill.Repository,
 ) []string {
+	sources := messageusage.For[model.Request](ctx, inv)
+	if sources != nil {
+		// Compaction replays this processor but keeps the original overview.
+		sources.SkillResults = nil
+	}
 	loaded := p.getLoadedSkills(inv)
 	if len(loaded) == 0 {
 		p.removeLoadedContextMessage(req)
@@ -223,7 +229,7 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 			continue
 		}
 		msg := &req.Messages[idx]
-		out, ok := p.buildToolResultContent(
+		out, start, ok := p.buildToolResultContent(
 			ctx,
 			inv,
 			repo,
@@ -234,6 +240,12 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 			continue
 		}
 		msg.Content = out
+		if sources != nil {
+			if sources.SkillResults == nil {
+				sources.SkillResults = make(map[int]string)
+			}
+			sources.SkillResults[idx] = out[start:]
+		}
 		materialized[skillName] = struct{}{}
 	}
 
@@ -244,15 +256,27 @@ func (p *SkillsToolResultRequestProcessor) applyLoadedSkillContext(
 		loaded,
 		materialized,
 	)
-	if fallbackContent == "" {
-		p.removeLoadedContextMessage(req)
-	} else if p.skipFallbackOnSessionSummary &&
+	if fallbackContent != "" && p.skipFallbackOnSessionSummary &&
 		len(inv.RunOptions.SkillLoads) == 0 &&
 		hasSessionSummary(inv) &&
 		!hasCompactedToolResultMessages(inv) {
-		p.removeLoadedContextMessage(req)
-	} else {
-		p.upsertLoadedContextMessage(req, fallbackContent)
+		fallbackContent = ""
+	}
+	before := len(req.Messages)
+	idx := p.upsertLoadedContextMessage(req, fallbackContent)
+	if sources != nil && idx >= 0 {
+		// Inserting or removing the fallback shifts subsequent tool results.
+		results := make(map[int]string, len(sources.SkillResults)+1)
+		for i, text := range sources.SkillResults {
+			if i >= idx {
+				i += len(req.Messages) - before
+			}
+			results[i] = text
+		}
+		if fallbackContent != "" {
+			results[idx] = fallbackContent
+		}
+		sources.SkillResults = results
 	}
 	return loaded
 }
@@ -397,7 +421,7 @@ func (p *SkillsToolResultRequestProcessor) buildToolResultContent(
 	repo skill.Repository,
 	skillName string,
 	toolOutput string,
-) (string, bool) {
+) (string, int, bool) {
 	sk, err := skill.GetForContext(ctx, repo, skillName)
 	if err != nil || sk == nil {
 		log.WarnfContext(
@@ -406,7 +430,7 @@ func (p *SkillsToolResultRequestProcessor) buildToolResultContent(
 			skillName,
 			err,
 		)
-		return "", false
+		return "", 0, false
 	}
 
 	var b strings.Builder
@@ -418,6 +442,7 @@ func (p *SkillsToolResultRequestProcessor) buildToolResultContent(
 		b.WriteString(base)
 		b.WriteString("\n\n")
 	}
+	start := b.Len()
 
 	if strings.TrimSpace(sk.Body) != "" {
 		b.WriteString("[Loaded] ")
@@ -443,7 +468,7 @@ func (p *SkillsToolResultRequestProcessor) buildToolResultContent(
 			b.WriteString(docText)
 		}
 	}
-	return b.String(), true
+	return b.String(), start, true
 }
 
 func (p *SkillsToolResultRequestProcessor) getDocsSelection(
@@ -596,35 +621,35 @@ func (p *SkillsToolResultRequestProcessor) appendSkillPathHints(
 func (p *SkillsToolResultRequestProcessor) upsertLoadedContextMessage(
 	req *model.Request,
 	content string,
-) {
+) int {
 	if req == nil {
-		return
+		return -1
 	}
 	text := strings.TrimSpace(content)
 	if text == "" {
-		p.removeLoadedContextMessage(req)
-		return
+		return p.removeLoadedContextMessage(req)
 	}
 	idx := findLoadedContextMessageIndex(req.Messages)
 	if idx >= 0 {
 		req.Messages[idx].Content = text
-		return
+		return idx
 	}
 	msg := model.NewSystemMessage(text)
-	insertAfterLastSystemMessage(req, msg)
+	return insertAfterLastSystemMessage(req, msg)
 }
 
 func (p *SkillsToolResultRequestProcessor) removeLoadedContextMessage(
 	req *model.Request,
-) {
+) int {
 	if req == nil || len(req.Messages) == 0 {
-		return
+		return -1
 	}
 	idx := findLoadedContextMessageIndex(req.Messages)
 	if idx < 0 {
-		return
+		return -1
 	}
 	req.Messages = append(req.Messages[:idx], req.Messages[idx+1:]...)
+	return idx
 }
 
 func findLoadedContextMessageIndex(msgs []model.Message) int {
@@ -642,9 +667,9 @@ func findLoadedContextMessageIndex(msgs []model.Message) int {
 func insertAfterLastSystemMessage(
 	req *model.Request,
 	msg model.Message,
-) {
+) int {
 	if req == nil {
-		return
+		return -1
 	}
 	systemMsgIndex := findLastSystemMessageIndex(req.Messages)
 	if systemMsgIndex >= 0 {
@@ -653,9 +678,10 @@ func insertAfterLastSystemMessage(
 			append([]model.Message{msg},
 				req.Messages[systemMsgIndex+1:]...)...,
 		)
-		return
+		return systemMsgIndex + 1
 	}
 	req.Messages = append([]model.Message{msg}, req.Messages...)
+	return 0
 }
 
 func (p *SkillsToolResultRequestProcessor) maybeOffloadLoadedSkills(

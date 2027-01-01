@@ -1945,6 +1945,17 @@ func sanitizeRequestMessages(
 		req.Tools,
 	)
 	req.Messages = result.Messages
+	if result.SourceIndexes != nil {
+		if s := messageusage.For[model.Request](ctx, invocation); s != nil && len(s.SkillResults) > 0 {
+			results := make(map[int]string, len(s.SkillResults))
+			for i, original := range result.SourceIndexes {
+				if text := s.SkillResults[original]; text != "" {
+					results[i] = text
+				}
+			}
+			s.SkillResults = results
+		}
+	}
 	summaryview.RebaseAfterTransform(
 		invocation,
 		before,
@@ -3357,6 +3368,11 @@ func (f *Flow) runBeforeModelCallbacks(
 		return withInvocationContextIfMissing(ctx, invocation), resp, nil
 	}
 	ctx = withInvocationContextIfMissing(ctx, invocation)
+	if pluginCallbacks != nil && len(pluginCallbacks.BeforeModel) > 0 {
+		if s := messageusage.For[model.Request](ctx, invocation); s != nil && s.Expected != nil {
+			recordPluginMessages(s, llmRequest.Messages)
+		}
+	}
 	newCtx, resp, err := runBeforeModelCallbacksWith(ctx, invocation, llmRequest, f.modelCallbacks, preserveTools)
 	if err != nil {
 		log.ErrorfContext(newCtx, "Before model callback failed for agent %s: %v", invocation.AgentName, err)
