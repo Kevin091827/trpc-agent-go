@@ -1916,6 +1916,30 @@ counters must support concurrent calls. Tool-result compaction and model token
 tailoring keep their independent defaults; configure those paths explicitly
 when the same estimates are needed.
 
+##### Message usage per model call
+
+Pass `observe` to `Runner.Run` to estimate how much of the context window
+each message category occupies after `BeforeModel` and before model tailoring.
+
+```go
+observe := agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) {
+    for _, row := range u.MessageBreakdown() {
+        fmt.Printf("%s %d (%.2f%%)\n", row.Category, row.Tokens, 100*row.WindowRatio)
+    }
+})
+```
+
+`global_instruction` includes the active global instruction and the built-in
+global instruction plugin. Summaries, preloaded memory and session recall
+count as `conversation` even inside a system message. Other system guidance
+counts as `system`. A callback edit that prevents matching moves the whole
+affected message to `other`.
+
+The estimates sum to `Estimate.MessageTokens` when available. Tool schemas
+are counted separately by `ToolDeclarationBreakdown()`. A reported input
+total updates `UsedTokens` while the rows remain estimates. Serialize the
+rows separately when sending them to a client.
+
 #### 7. Token Tailoring
 
 Token Tailoring is an intelligent message management technique designed to automatically trim messages when they exceed the model's context window limits, ensuring requests can be successfully sent to the LLM API. This feature is particularly useful for long conversation scenarios, allowing you to keep the message list within the model's token limits while preserving key context.

@@ -10,9 +10,12 @@
 package llmflow
 
 import (
+	"bytes"
 	"context"
+	"slices"
 
 	"trpc.group/trpc-go/trpc-agent-go/agent"
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
 	"trpc.group/trpc-go/trpc-agent-go/log"
 	"trpc.group/trpc-go/trpc-agent-go/model"
@@ -23,6 +26,15 @@ const contextUsageCallIndexKey = "llmflow:context_usage_call_index"
 type contextUsageTracker struct {
 	snapshot model.ContextWindowUsage
 	callback func(context.Context, model.ContextWindowUsage)
+}
+
+func withMessageSources(ctx context.Context, inv *agent.Invocation) context.Context {
+	if inv != nil {
+		if callback, _ := agent.ContextWindowUsageFromRunOptions(&inv.RunOptions); callback != nil {
+			return messageusage.WithSources(ctx, inv, &messageusage.Sources[model.Request]{})
+		}
+	}
+	return ctx
 }
 
 func newContextUsageTracker(
@@ -48,6 +60,12 @@ func newContextUsageTracker(
 		ModelName:     info.Name,
 		ContextWindow: max(window, 0),
 		Source:        model.ContextUsageSourceUnknown,
+	}
+	// Only the flow's final estimate consumes the recorded sources. An
+	// independent estimate inside BeforeModel keeps its normal contract.
+	if sources := messageusage.For[model.Request](ctx, inv); sources != nil {
+		ctx = messageusage.WithSources(ctx, req, sources)
+		defer func() { *sources = messageusage.Sources[model.Request]{} }()
 	}
 	if estimate := estimateContextUsage(ctx, counter, req); estimate != nil {
 		snapshot.Estimate = estimate
@@ -120,4 +138,31 @@ func reportedInputTokens(usage *model.Usage) int {
 		read = details.CachedTokens
 	}
 	return usage.PromptTokens + read + details.CacheCreationTokens
+}
+
+// snapshotUsageMessages isolates mutable text and tool arguments for the
+// BeforeModel comparison. Avoid duplicating media buffers or serializing
+// arbitrary provider extensions for diagnostics.
+func snapshotUsageMessages(messages []model.Message) *model.Request {
+	before := slices.Clone(messages)
+	for i := range before {
+		m := &before[i]
+		if m.ProviderData != nil {
+			record := *m.ProviderData
+			record.Payload = bytes.Clone(record.Payload)
+			m.ProviderData = &record
+		}
+		m.ContentParts = slices.Clone(m.ContentParts)
+		for j, part := range m.ContentParts {
+			if part.Text != nil {
+				text := *part.Text
+				m.ContentParts[j].Text = &text
+			}
+		}
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+		for j, call := range m.ToolCalls {
+			m.ToolCalls[j].Function.Arguments = bytes.Clone(call.Function.Arguments)
+		}
+	}
+	return &model.Request{Messages: before}
 }

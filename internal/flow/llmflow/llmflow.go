@@ -35,6 +35,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/flow/toolsnapshot"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonmap"
 	"trpc.group/trpc-go/trpc-agent-go/internal/jsonrepair"
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/modelcontext"
 	imodelrequest "trpc.group/trpc-go/trpc-agent-go/internal/modelrequest"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
@@ -995,6 +996,7 @@ func (f *Flow) runModelStep(ctx context.Context, invocation *agent.Invocation, e
 		}()
 	}
 	// 1. Preprocess (prepare request).
+	ctx = withMessageSources(ctx, invocation)
 	rebuildPlan := f.preprocess(ctx, invocation, llmRequest, eventChan)
 	if invocation.EndInvocation {
 		return lastEvent, nil
@@ -3335,6 +3337,12 @@ func (f *Flow) runBeforeModelCallbacks(
 	if invocation != nil && invocation.Plugins != nil {
 		pluginCallbacks = invocation.Plugins.ModelCallbacks()
 	}
+	if (pluginCallbacks != nil && len(pluginCallbacks.BeforeModel) > 0) ||
+		(f.modelCallbacks != nil && len(f.modelCallbacks.BeforeModel) > 0) {
+		if s := messageusage.For[model.Request](ctx, invocation); s != nil {
+			s.Expected = snapshotUsageMessages(llmRequest.Messages)
+		}
+	}
 	callbacksAttached := pluginCallbacks != nil || f.modelCallbacks != nil
 	if !callbacksAttached {
 		return ctx, nil, nil
@@ -3422,6 +3430,10 @@ func wrapBeforeModelCallbacksWithInvocation(
 				args.Request,
 				preserveTools,
 			)
+			sources := messageusage.For[model.Request](ctx, invocation)
+			if sources != nil {
+				ctx = messageusage.WithSources(ctx, args, sources)
+			}
 			result, err := callback(ctx, args)
 			if result != nil && result.Context != nil {
 				clonedResult := *result
@@ -3429,6 +3441,9 @@ func wrapBeforeModelCallbacksWithInvocation(
 					result.Context,
 					invocationFromContextOrFallback(ctx, invocation),
 				)
+				if sources != nil && messageusage.For[model.Request](resultCtx, invocation) != sources {
+					resultCtx = messageusage.WithSources(resultCtx, invocation, sources)
+				}
 				clonedResult.Context = enforceCallLimitFinalizationToolFree(
 					resultCtx,
 					invocation,

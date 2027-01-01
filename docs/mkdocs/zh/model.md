@@ -1865,6 +1865,27 @@ summarizer := summary.NewSummarizer(
 自定义计数器须支持并发调用。Tool result 压缩和模型层 token tailoring 保留独立
 默认值，如需相同的估算口径，应为这些路径显式配置计数器。
 
+##### 每次模型调用的消息用量
+
+将 `observe` 传给 `Runner.Run`，即可查看各类消息的预估 Token 数和窗口占比。
+统计时点在 `BeforeModel` 执行完毕后、模型侧裁剪前。
+
+```go
+observe := agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) {
+    for _, row := range u.MessageBreakdown() {
+        fmt.Printf("%s %d (%.2f%%)\n", row.Category, row.Tokens, 100*row.WindowRatio)
+    }
+})
+```
+
+`global_instruction` 包含本次生效的全局指令和内置全局指令插件注入的内容。
+摘要、预加载记忆和会话召回即使写入系统消息，也计入 `conversation`。
+其他系统提示计入 `system`。回调改写后无法匹配的消息整条计入 `other`。
+
+有估算结果时，消息分项之和等于 `Estimate.MessageTokens`。工具声明由
+`ToolDeclarationBreakdown()` 单独统计。模型上报的输入总量会更新 `UsedTokens`，
+各分项仍是本地估算值。向前端发送数据时，请将分项单独序列化。
+
 #### 7. Token 裁剪（Token Tailoring）
 
 Token Tailoring 是一种智能的消息管理技术，用于在消息超出模型上下文窗口限制时自动裁剪消息，确保请求能够成功发送到 LLM API。该功能特别适用于长对话场景，能够在保留关键上下文的同时，将消息列表控制在模型的 token 限制内。
