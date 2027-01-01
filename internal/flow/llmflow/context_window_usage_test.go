@@ -12,6 +12,7 @@ package llmflow
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/plugin"
 	"trpc.group/trpc-go/trpc-agent-go/session"
+	"trpc.group/trpc-go/trpc-agent-go/session/inmemory"
 	"trpc.group/trpc-go/trpc-agent-go/tool"
 	"trpc.group/trpc-go/trpc-agent-go/tool/function"
 )
@@ -304,4 +306,103 @@ func TestContextWindowUsageStoppedStream(t *testing.T) {
 	cancel()
 	run(&model.Response{IsPartial: true}, true)
 	require.Equal(t, 1, count)
+}
+
+func TestContextWindowUsageRebuiltConversation(t *testing.T) {
+	svc := &summaryInjectingService{Service: inmemory.NewSessionService()}
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	sess := &session.Session{Summaries: map[string]*session.Summary{
+		"": {Summary: strings.Repeat("old summary ", 100)},
+	}}
+	var got model.ContextWindowUsage
+	opts := agent.NewRunOptions(agent.WithModelContextWindow(100),
+		agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) { got = u },
+			agent.WithContextUsageTokenCounter(model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1)))))
+	inv := runInvocationWithUserMessage(&namedFlowModel{name: "rebuild"},
+		agent.WithInvocationSession(sess), agent.WithInvocationSessionService(svc),
+		agent.WithInvocationRunOptions(opts))
+	var formatted []string
+	f := New([]flow.RequestProcessor{
+		processor.NewInstructionRequestProcessor("help", "rules"),
+		processor.NewContentRequestProcessor(processor.WithAddSessionSummary(true),
+			processor.WithSummaryFormatter(func(text string) string {
+				formatted = append(formatted, text)
+				return text
+			})),
+	}, nil, Options{EnableContextCompaction: true, ContextCompactionThresholdRatio: 0.8})
+	_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 16))
+	require.NoError(t, err)
+	require.Equal(t, 1, svc.Calls())
+	require.Len(t, formatted, 2)
+	require.Equal(t, "compressed history", formatted[1])
+	require.Equal(t, []model.MessageUsage{
+		{Category: model.MessageCategorySystem, Tokens: 8, WindowRatio: 0.08},
+		{Category: model.MessageCategoryGlobalInstruction, Tokens: 5, WindowRatio: 0.05},
+		{Category: model.MessageCategoryConversation, Tokens: 22, WindowRatio: 0.22},
+	}, got.MessageBreakdown())
+}
+
+func TestContextWindowUsageCallbackEdits(t *testing.T) {
+	var got model.ContextWindowUsage
+	opts := agent.NewRunOptions(agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) { got = u },
+		agent.WithContextUsageTokenCounter(model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1)))))
+	inv := runInvocationWithUserMessage(&namedFlowModel{name: "edits"},
+		agent.WithInvocationRunOptions(opts), agent.WithInvocationPlugins(plugin.MustNewManager(
+			&hookPlugin{name: "replace-context", reg: func(r *plugin.Registry) {
+				r.BeforeModel(func(context.Context, *model.BeforeModelArgs) (*model.BeforeModelResult, error) {
+					return &model.BeforeModelResult{Context: context.Background()}, nil
+				})
+			}}, plugin.NewGlobalInstruction("shared"))))
+	cb := model.NewCallbacks().RegisterBeforeModel(func(_ context.Context, req *model.Request) (*model.Response, error) {
+		*req.Messages[1].ContentParts[0].Text = "new"
+		req.Messages = append(req.Messages, model.NewUserMessage("extra"))
+		return nil, nil
+	})
+	part := "before"
+	f := New([]flow.RequestProcessor{&seedMessagesRequestProcessor{messages: []model.Message{
+		{Role: model.RoleUser, ContentParts: []model.ContentPart{{Type: model.ContentTypeText, Text: &part}}},
+		model.NewUserMessage("kept"),
+	}}}, nil, Options{ModelCallbacks: cb})
+	_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 8))
+	require.NoError(t, err)
+	require.Equal(t, []model.MessageUsage{
+		{Category: model.MessageCategoryGlobalInstruction, Tokens: 6},
+		{Category: model.MessageCategoryConversation, Tokens: 4},
+		{Category: model.MessageCategoryOther, Tokens: 8},
+	}, got.MessageBreakdown())
+}
+
+func TestContextWindowUsageNestedRun(t *testing.T) {
+	var got model.ContextWindowUsage
+	opts := agent.NewRunOptions(agent.WithContextWindowUsage(func(_ context.Context, u model.ContextWindowUsage) { got = u },
+		agent.WithContextUsageTokenCounter(model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1)))))
+	inv := runInvocationWithUserMessage(&namedFlowModel{name: "parent"},
+		agent.WithInvocationRunOptions(opts), agent.WithInvocationPlugins(plugin.MustNewManager(plugin.NewGlobalInstruction("policy"))),
+		agent.WithInvocationSession(&session.Session{Summaries: map[string]*session.Summary{"": {Summary: "past"}}}))
+	cb := model.NewCallbacks().RegisterBeforeModel(func(ctx context.Context, req *model.Request) (*model.Response, error) {
+		// A standalone estimate and an untracked child share the callback
+		// context. Neither may consume or amend the parent's sources.
+		estimate, err := model.EstimateRequestTokens(ctx, nil, req)
+		require.NoError(t, err)
+		require.Equal(t, []model.MessageUsage{{Category: model.MessageCategoryOther, Tokens: estimate.MessageTokens}},
+			(model.ContextWindowUsage{Estimate: &estimate}).MessageBreakdown())
+		child := runInvocationWithUserMessage(&namedFlowModel{name: "child"})
+		f := New([]flow.RequestProcessor{processor.NewInstructionRequestProcessor("help", "child policy")}, nil, Options{})
+		_, err = f.runOneStep(ctx, child, make(chan *event.Event, 8))
+		return nil, err
+	})
+	// GlobalInstruction creates a new leading system message. The summary
+	// remains in the second system message following the user seed.
+	f := New([]flow.RequestProcessor{
+		&seedMessagesRequestProcessor{messages: []model.Message{model.NewUserMessage("seed"), model.NewSystemMessage("help")}},
+		processor.NewContentRequestProcessor(processor.WithAddSessionSummary(true),
+			processor.WithSummaryFormatter(func(s string) string { return s })),
+	}, nil, Options{ModelCallbacks: cb})
+	_, err := f.runOneStep(context.Background(), inv, make(chan *event.Event, 16))
+	require.NoError(t, err)
+	require.Equal(t, []model.MessageUsage{
+		{Category: model.MessageCategorySystem, Tokens: 6},
+		{Category: model.MessageCategoryGlobalInstruction, Tokens: 6},
+		{Category: model.MessageCategoryConversation, Tokens: 12},
+	}, got.MessageBreakdown())
 }

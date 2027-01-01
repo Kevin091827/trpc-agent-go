@@ -13,6 +13,7 @@ import (
 	"context"
 	"strings"
 
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 )
 
@@ -63,25 +64,29 @@ func (p *GlobalInstruction) Register(r *Registry) {
 }
 
 func (p *GlobalInstruction) beforeModel(
-	_ context.Context,
+	ctx context.Context,
 	args *model.BeforeModelArgs,
 ) (*model.BeforeModelResult, error) {
 	if p == nil || args == nil || args.Request == nil {
 		return nil, nil
 	}
-	applyGlobalInstruction(args.Request, p.instruction)
+	instr := strings.TrimSpace(p.instruction)
+	if instr == "" {
+		return nil, nil
+	}
+	applyGlobalInstruction(args.Request, instr)
+	if s := messageusage.For[model.Request](ctx, args); s != nil && s.Expected != nil {
+		before := len(s.Expected.Messages)
+		applyGlobalInstruction(s.Expected, instr)
+		s.Separate = s.Separate || len(s.Expected.Messages) > before
+		if !s.Separate {
+			s.Global = append(s.Global, instr)
+		}
+	}
 	return nil, nil
 }
 
 func applyGlobalInstruction(req *model.Request, instr string) {
-	if req == nil {
-		return
-	}
-	instr = strings.TrimSpace(instr)
-	if instr == "" {
-		return
-	}
-
 	if len(req.Messages) == 0 {
 		req.Messages = []model.Message{model.NewSystemMessage(instr)}
 		return

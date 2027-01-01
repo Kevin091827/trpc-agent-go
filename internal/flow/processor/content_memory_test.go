@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"trpc.group/trpc-go/trpc-agent-go/agent"
 	"trpc.group/trpc-go/trpc-agent-go/event"
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/memory"
 	"trpc.group/trpc-go/trpc-agent-go/model"
 	"trpc.group/trpc-go/trpc-agent-go/session"
@@ -1608,4 +1609,30 @@ func TestContentRequestProcessor_AggregatePrefixSummariesUsesEarliestCutoff(t *t
 		require.Contains(t, text, "summary b")
 		assert.True(t, cutoff.IsZero())
 	})
+}
+
+func TestMessageBreakdownSessionContext(t *testing.T) {
+	svc := &mockSearchableSessionService{Service: inmemory.NewSessionService(), searchResults: []session.EventSearchResult{{
+		SessionKey: session.Key{AppName: "app", UserID: "user", SessionID: "prior"}, Role: model.RoleAssistant, Text: "Kyoto", Score: 0.91,
+	}}}
+	t.Cleanup(func() { require.NoError(t, svc.Close()) })
+	inv := agent.NewInvocation(agent.WithInvocationMessage(model.NewUserMessage("hello")),
+		agent.WithInvocationSession(&session.Session{AppName: "app", UserID: "user", Summaries: map[string]*session.Summary{"": {Summary: "summary"}}}))
+	inv.MemoryService = &mockMemoryService{memories: []*memory.Entry{newTestMemoryEntry("mem-1", "Likes tea")}}
+	inv.SessionService = svc
+	p := NewContentRequestProcessor(WithPreloadMemory(-1), WithPreloadSessionRecall(1), WithAddSessionSummary(true))
+	req := model.NewRequest([]model.Message{model.NewSystemMessage("help")})
+	sources := &messageusage.Sources[model.Request]{}
+	p.ProcessRequest(messageusage.WithSources(context.Background(), inv, sources), inv, req, nil)
+	require.Contains(t, req.Messages[0].Content, "Likes tea")
+	require.Contains(t, req.Messages[0].Content, "summary")
+	require.Contains(t, req.Messages[0].Content, "Kyoto")
+	ctx := messageusage.WithSources(context.Background(), req, sources)
+	estimate, err := model.EstimateRequestTokens(ctx, model.NewSimpleTokenCounter(model.WithApproxRunesPerToken(1)), req)
+	require.NoError(t, err)
+	got := model.ContextWindowUsage{Estimate: &estimate}
+	require.Equal(t, []model.MessageUsage{
+		{Category: model.MessageCategorySystem, Tokens: 6},
+		{Category: model.MessageCategoryConversation, Tokens: estimate.MessageTokens - 6},
+	}, got.MessageBreakdown())
 }

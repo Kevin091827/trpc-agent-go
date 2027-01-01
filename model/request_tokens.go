@@ -21,7 +21,8 @@ import (
 )
 
 // RequestTokenEstimate breaks down the estimated input tokens of a [Request].
-// The value also retains per-kind counts for [ContextWindowUsage.ToolDeclarationBreakdown].
+// It retains tool counts for [ContextWindowUsage.ToolDeclarationBreakdown]
+// and, in LLM agent snapshots, sources for [ContextWindowUsage.MessageBreakdown].
 // Only the two aggregate counts are serialized by encoding/json.
 type RequestTokenEstimate struct {
 	// MessageTokens includes tool calls and tool results in the history.
@@ -31,6 +32,7 @@ type RequestTokenEstimate struct {
 
 	// Keep the estimate comparable and allocate rows only when requested.
 	toolTokens [len(declarationKinds)]int
+	messages   messageTokens
 }
 
 // This is also the display order. Keep KindOther last as the fallback
@@ -79,6 +81,7 @@ func EstimateRequestTokens(ctx context.Context, counter TokenCounter, req *Reque
 	if err := estimate.countToolDeclarations(ctx, counter, req.Tools); err != nil {
 		return RequestTokenEstimate{}, err
 	}
+	estimate.countMessageSources(ctx, counter, req)
 	return estimate, nil
 }
 

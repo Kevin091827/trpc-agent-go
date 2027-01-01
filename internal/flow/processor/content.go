@@ -29,6 +29,7 @@ import (
 	"trpc.group/trpc-go/trpc-agent-go/internal/errorcontent"
 	"trpc.group/trpc-go/trpc-agent-go/internal/fileref"
 	iflow "trpc.group/trpc-go/trpc-agent-go/internal/flow"
+	"trpc.group/trpc-go/trpc-agent-go/internal/messageusage"
 	"trpc.group/trpc-go/trpc-agent-go/internal/providerdata"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/messageorigin"
 	"trpc.group/trpc-go/trpc-agent-go/internal/state/summaryinject"
@@ -790,6 +791,16 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 	summarySelection := p.sessionSummaryForRequest(invocation, skipHistory)
 	summaryText := summarySelection.text
 	summaryCutoff := summarySelection.cutoff
+	// Only these three injections can append session context to the first
+	// system message. User-mode blocks already count as conversation.
+	sources := messageusage.For[model.Request](ctx, invocation)
+	var previous int
+	if sources != nil {
+		sources.Conversation = "" // A compaction rebuild replays this processor.
+		if i := findSystemMessageIndex(req.Messages); i >= 0 {
+			previous = len(req.Messages[i].Content)
+		}
+	}
 	userContextBlocks = p.appendPreloadMemoryContext(
 		ctx,
 		invocation,
@@ -809,6 +820,16 @@ func (p *ContentRequestProcessor) appendSessionMessages(
 		skipHistory,
 		userContextBlocks,
 	)
+
+	if sources != nil {
+		if i := findSystemMessageIndex(req.Messages); i >= 0 {
+			text := req.Messages[i].Content[previous:]
+			if previous > 0 {
+				text = strings.TrimPrefix(text, "\n\n")
+			}
+			sources.Conversation = text
+		}
+	}
 
 	history := p.sessionHistoryAfterCutoff(
 		invocation,
